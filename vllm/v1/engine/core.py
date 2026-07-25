@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
+import json
 import os
 import queue
 import signal
@@ -8,7 +9,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Generator
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from inspect import isclass, signature
 from logging import DEBUG
@@ -79,8 +80,91 @@ logger = init_logger(__name__)
 
 POLLING_TIMEOUT_S = 2.5
 HANDSHAKE_TIMEOUT_MINS = 5
+QUEUE_ALIGNED_TTFT_DIAGNOSTIC_PATH_ENV = (
+    "VLLM_QUEUE_ALIGNED_TTFT_DIAGNOSTIC_PATH"
+)
 
 _R = TypeVar("_R")  # Return type for collective_rpc
+
+
+class _QueueAlignedTTFTDiagnostic:
+    """Run probe simulations from the state immediately before admission."""
+
+    def __init__(self, output_path: str, vllm_config: VllmConfig) -> None:
+        scheduler_config = vllm_config.scheduler_config
+        context_feature_coeff = (
+            scheduler_config.simulation_prefill_x_context_coeff
+            if scheduler_config.simulation_batch_time_feature_set == "cross_term"
+            else scheduler_config.simulation_sum_sq_coeff
+        )
+        self._simulator = NativeSchedulerSimulationWorker(
+            interval_s=0.0,
+            intercept=scheduler_config.simulation_intercept,
+            prefill_coeff=scheduler_config.simulation_prefill_coeff,
+            prefill_sq_coeff=scheduler_config.simulation_prefill_sq_coeff,
+            decode_coeff=scheduler_config.simulation_decode_coeff,
+            sum_coeff=scheduler_config.simulation_sum_coeff,
+            sum_sq_coeff=context_feature_coeff,
+        )
+        self._executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="queue-aligned-ttft",
+        )
+        self._output = open(output_path, "a", encoding="utf-8", buffering=1)
+
+    def submit(
+        self,
+        *,
+        request_id: str,
+        prompt_tokens: int,
+        snapshot: Any,
+    ) -> None:
+        self._executor.submit(
+            self._simulate_and_write,
+            request_id,
+            prompt_tokens,
+            snapshot,
+        )
+
+    def _simulate_and_write(
+        self,
+        request_id: str,
+        prompt_tokens: int,
+        snapshot: Any,
+    ) -> None:
+        started_at = time.perf_counter()
+        record: dict[str, Any] = {
+            "request_id": request_id,
+            "prompt_tokens": prompt_tokens,
+            "snapshot_version": snapshot.version,
+            "snapshot_timestamp": snapshot.created_at,
+            "snapshot_build_latency_ms": snapshot.build_latency_ms,
+            "snapshot_num_requests": len(snapshot.requests),
+        }
+        try:
+            metadata = self._simulator.run_simulation(
+                snapshot,
+                prompt_tokens=prompt_tokens,
+                stop_mode="prefill_done",
+            )
+            record.update(
+                {
+                    "status": "ok",
+                    "estimated_ttft_ms": float(metadata["estimated_wait_ms"]),
+                    "simulated_batches": int(metadata["num_batches"]),
+                }
+            )
+        except Exception as exc:
+            record.update({"status": "error", "error": repr(exc)})
+        record["diagnostic_wall_time_ms"] = (
+            time.perf_counter() - started_at
+        ) * 1000.0
+        self._output.write(json.dumps(record, sort_keys=True) + "\n")
+
+    def close(self) -> None:
+        self._executor.shutdown(wait=True)
+        self._simulator.stop()
+        self._output.close()
 
 
 class EngineCore:
@@ -309,6 +393,32 @@ class EngineCore:
             self.step if self.batch_queue is None else self.step_with_batch_queue
         )
         self._last_schedule_ts: Optional[float] = None
+        self._queue_aligned_ttft_diagnostic: Optional[
+            _QueueAlignedTTFTDiagnostic
+        ] = None
+        queue_aligned_diagnostic_path = os.environ.get(
+            QUEUE_ALIGNED_TTFT_DIAGNOSTIC_PATH_ENV
+        )
+        if queue_aligned_diagnostic_path:
+            if not self.log_stats:
+                raise ValueError(
+                    f"{QUEUE_ALIGNED_TTFT_DIAGNOSTIC_PATH_ENV} requires "
+                    "request statistics to be enabled."
+                )
+            if self.batch_queue is not None:
+                raise ValueError(
+                    f"{QUEUE_ALIGNED_TTFT_DIAGNOSTIC_PATH_ENV} does not support "
+                    "asynchronous batch queues."
+                )
+            if not isinstance(self.scheduler, V1Scheduler):
+                raise ValueError(
+                    f"{QUEUE_ALIGNED_TTFT_DIAGNOSTIC_PATH_ENV} requires the "
+                    "default V1 scheduler."
+                )
+            self._queue_aligned_ttft_diagnostic = _QueueAlignedTTFTDiagnostic(
+                queue_aligned_diagnostic_path,
+                vllm_config,
+            )
 
     def _resolve_snapshot_consumer_interval_s(self) -> Optional[float]:
         intervals = [
@@ -421,7 +531,30 @@ class EngineCore:
                 "Disabling KVTransfer for this request."
             )
 
+        diagnostic_snapshot = None
+        if self._queue_aligned_ttft_diagnostic is not None:
+            snapshot_started_at = time.perf_counter()
+            diagnostic_snapshot = self.scheduler._build_state_snapshot(None)
+            diagnostic_snapshot.build_latency_ms = (
+                time.perf_counter() - snapshot_started_at
+            ) * 1000.0
+            if diagnostic_snapshot.inflight_batch is not None:
+                raise RuntimeError(
+                    "Queue-aligned TTFT diagnostic captured an in-flight batch "
+                    "while admitting a request."
+                )
+
         self.scheduler.add_request(request)
+
+        if (
+            self._queue_aligned_ttft_diagnostic is not None
+            and diagnostic_snapshot is not None
+        ):
+            self._queue_aligned_ttft_diagnostic.submit(
+                request_id=request.request_id,
+                prompt_tokens=request.num_prompt_tokens,
+                snapshot=diagnostic_snapshot,
+            )
 
     def abort_requests(self, request_ids: list[str]):
         """Abort requests from the scheduler."""
@@ -591,6 +724,8 @@ class EngineCore:
         return engine_core_outputs, model_executed
 
     def shutdown(self):
+        if self._queue_aligned_ttft_diagnostic is not None:
+            self._queue_aligned_ttft_diagnostic.close()
         if self.scheduler_simulator is not None:
             self.scheduler_simulator.stop()
         if self.snapshot_shm_publisher is not None:
