@@ -21,6 +21,7 @@ logger = init_logger(__name__)
 
 RunnerType = Literal["generate", "pooling", "draft"]
 SchedulerPolicy = Literal["fcfs", "priority"]
+BatchTimeFeatureSet = Literal["legacy", "cross_term"]
 
 
 @config
@@ -132,6 +133,8 @@ class SchedulerConfig:
     simulation_decode_coeff: float = 0
     simulation_sum_coeff: float = 0
     simulation_sum_sq_coeff: float = 0
+    simulation_batch_time_feature_set: BatchTimeFeatureSet = "legacy"
+    simulation_prefill_x_context_coeff: float = 0
     output_length_model_path: Optional[str] = None
     output_length_tail_quantile: float = 0.9
     enable_snapshot_shm_publishing: bool = False
@@ -339,6 +342,27 @@ class SchedulerConfig:
             raise ValueError(
                 "wait_time_simulation_interval_ms must be greater than 0 when "
                 "enable_wait_time_simulation is True."
+            )
+        if self.simulation_batch_time_feature_set not in ("legacy", "cross_term"):
+            raise ValueError(
+                "simulation_batch_time_feature_set must be one of: "
+                "legacy, cross_term."
+            )
+        if (
+            self.simulation_batch_time_feature_set == "legacy"
+            and self.simulation_prefill_x_context_coeff != 0
+        ):
+            raise ValueError(
+                "simulation_prefill_x_context_coeff is only valid with "
+                "simulation_batch_time_feature_set='cross_term'."
+            )
+        if (
+            self.simulation_batch_time_feature_set == "cross_term"
+            and self.simulation_sum_sq_coeff != 0
+        ):
+            raise ValueError(
+                "simulation_sum_sq_coeff is only valid with "
+                "simulation_batch_time_feature_set='legacy'."
             )
         if (
             self.enable_snapshot_shm_publishing

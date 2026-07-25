@@ -166,6 +166,12 @@ class EngineCore:
         self._snapshot_shm_publish_interval_s: Optional[float] = None
         self._next_snapshot_simulator_update_time = 0.0
         self._next_snapshot_shm_publish_time = 0.0
+        scheduler_cfg = vllm_config.scheduler_config
+        context_feature_coeff = (
+            scheduler_cfg.simulation_prefill_x_context_coeff
+            if scheduler_cfg.simulation_batch_time_feature_set == "cross_term"
+            else scheduler_cfg.simulation_sum_sq_coeff
+        )
         if vllm_config.scheduler_config.enable_wait_time_simulation:
             interval = (
                 vllm_config.scheduler_config.wait_time_simulation_interval_ms / 1000.0
@@ -178,11 +184,48 @@ class EngineCore:
                 prefill_sq_coeff=self.vllm_config.scheduler_config.simulation_prefill_sq_coeff,
                 decode_coeff=self.vllm_config.scheduler_config.simulation_decode_coeff,
                 sum_coeff=self.vllm_config.scheduler_config.simulation_sum_coeff,
-                sum_sq_coeff=self.vllm_config.scheduler_config.simulation_sum_sq_coeff,
+                sum_sq_coeff=context_feature_coeff,
             )
             self.scheduler_simulator.start()
-        scheduler_cfg = vllm_config.scheduler_config
         if scheduler_cfg.enable_snapshot_shm_publishing:
+            if int(scheduler_cfg.snapshot_shm_publish_interval_ms) != 0:
+                raise ValueError(
+                    "Correct SHM scheduler-state accounting requires "
+                    "snapshot_shm_publish_interval_ms=0."
+                )
+            if vllm_config.cache_config.enable_prefix_caching:
+                raise ValueError(
+                    "SHM scheduler-state accounting does not support prefix "
+                    "caching."
+                )
+            if vllm_config.speculative_config is not None:
+                raise ValueError(
+                    "SHM scheduler-state accounting does not support "
+                    "speculative decoding."
+                )
+            if scheduler_cfg.policy != "fcfs":
+                raise ValueError(
+                    "SHM scheduler-state accounting currently requires FCFS "
+                    "scheduling."
+                )
+            if scheduler_cfg.async_scheduling:
+                raise ValueError(
+                    "SHM scheduler-state accounting does not support async "
+                    "scheduling."
+                )
+            if (
+                scheduler_cfg.max_num_partial_prefills != 1
+                or scheduler_cfg.max_long_partial_prefills != 1
+            ):
+                raise ValueError(
+                    "SHM scheduler-state accounting requires a single "
+                    "concurrent partial prefill."
+                )
+            if self.scheduler.get_kv_connector() is not None:
+                raise ValueError(
+                    "SHM scheduler-state accounting does not support KV "
+                    "connectors."
+                )
             publish_interval_ms = int(scheduler_cfg.snapshot_shm_publish_interval_ms)
             self._snapshot_shm_publish_interval_s = publish_interval_ms / 1000.0
             self.snapshot_shm_publisher = SnapshotShmPublisher(
@@ -196,7 +239,7 @@ class EngineCore:
                 simulation_prefill_sq_coeff=scheduler_cfg.simulation_prefill_sq_coeff,
                 simulation_decode_coeff=scheduler_cfg.simulation_decode_coeff,
                 simulation_sum_coeff=scheduler_cfg.simulation_sum_coeff,
-                simulation_sum_sq_coeff=scheduler_cfg.simulation_sum_sq_coeff,
+                simulation_sum_sq_coeff=context_feature_coeff,
             )
 
         consumer_interval_s = self._resolve_snapshot_consumer_interval_s()
@@ -224,6 +267,14 @@ class EngineCore:
         # schedule and execute batches, and is required by pipeline parallelism
         # to eliminate pipeline bubbles.
         self.batch_queue_size = self.model_executor.max_concurrent_batches
+        if (
+            scheduler_cfg.enable_snapshot_shm_publishing
+            and self.batch_queue_size > 1
+        ):
+            raise ValueError(
+                "SHM scheduler-state accounting requires "
+                "max_concurrent_batches=1."
+            )
         self.batch_queue: Optional[
             deque[
                 tuple[

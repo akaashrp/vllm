@@ -117,6 +117,7 @@ class FinishedRequestStats:
     inference_time: float = 0.0
     decode_time: float = 0.0
     mean_time_per_output_token: float = 0.0
+    first_token_latency: float = 0.0
 
 
 class IterationStats:
@@ -242,6 +243,7 @@ class IterationStats:
             num_prompt_tokens=num_prompt_tokens,
             num_generation_tokens=req_stats.num_generation_tokens,
             max_tokens_param=max_tokens_param,
+            first_token_latency=req_stats.first_token_latency,
             queued_time=queued_time,
             prefill_time=prefill_time,
             inference_time=inference_time,

@@ -2,9 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from vllm.v1.core.sched.snapshot_serialization import (
+    decode_scheduler_state_snapshot,
+    encode_scheduler_state_snapshot,
     serialize_scheduler_state_snapshot,
 )
 from vllm.v1.core.sched.state_snapshot import (
+    InflightBatchSnapshot,
     RequestStateSnapshot,
     SchedulerConfigSnapshot,
     SchedulerKVCacheSnapshot,
@@ -52,9 +55,7 @@ def _build_snapshot() -> SchedulerStateSnapshot:
         kv_cache_total_blocks=8192,
         kv_cache_free_blocks=1024,
     )
-    parallel_snapshot = SchedulerParallelSnapshot(
-        decode_context_parallel_size=2
-    )
+    parallel_snapshot = SchedulerParallelSnapshot(decode_context_parallel_size=2)
     return SchedulerStateSnapshot(
         version=7,
         created_at=123.45,
@@ -72,7 +73,7 @@ def _build_snapshot() -> SchedulerStateSnapshot:
 def test_serialize_scheduler_state_snapshot_handles_nested_dataclasses():
     snapshot = _build_snapshot()
     serialized = serialize_scheduler_state_snapshot(snapshot)
-    
+
     expected = {
         "version": 7,
         "created_at": 123.45,
@@ -105,6 +106,7 @@ def test_serialize_scheduler_state_snapshot_handles_nested_dataclasses():
             "long_prefill_token_threshold": 512,
             "chunked_prefill_enabled": False,
             "policy": "fcfs",
+            "batch_time_feature_set": "legacy",
         },
         "kv_cache_config": {
             "num_gpu_blocks": 4096,
@@ -120,6 +122,46 @@ def test_serialize_scheduler_state_snapshot_handles_nested_dataclasses():
             "kv_cache_free_blocks": 1024,
         },
         "parallel_config": {"decode_context_parallel_size": 2},
+        "resident_set_size": 0,
+        "waiting_set_size": 0,
+        "prefill_backlog_running_tokens": 0,
+        "prefill_backlog_running_sq_sum_tokens": 0,
+        "prefill_backlog_waiting_tokens": 0,
+        "prefill_backlog_waiting_sq_sum_tokens": 0,
+        "prefill_backlog_total_tokens": 0,
+        "prefill_backlog_total_sq_sum_tokens": 0,
+        "decode_backlog_total_tokens": 0,
+        "running_context_length_sum_snapshot": 0,
+        "running_context_length_sq_sum_snapshot": 0,
+        "decode_reserve_tokens": 0,
+        "inflight_batch": None,
         "build_latency_ms": 0.0,
     }
     assert serialized == expected
+
+
+def test_inflight_batch_descriptor_round_trip():
+    snapshot = _build_snapshot()
+    snapshot.decode_reserve_tokens = 32
+    snapshot.inflight_batch = InflightBatchSnapshot(
+        batch_prefill_tokens=8,
+        batch_prefill_tokens_sq=64,
+        batch_decode_tokens=2,
+        batch_total_context_len=24,
+        batch_sq_sum_context_len=320,
+        projected_output_request_indices=(0,),
+        batch_prefill_x_processed_ctx_sum=96,
+    )
+
+    decoded = decode_scheduler_state_snapshot(encode_scheduler_state_snapshot(snapshot))
+
+    assert decoded["decode_reserve_tokens"] == 32
+    assert decoded["inflight_batch"] == {
+        "batch_prefill_tokens": 8,
+        "batch_prefill_tokens_sq": 64,
+        "batch_decode_tokens": 2,
+        "batch_total_context_len": 24,
+        "batch_sq_sum_context_len": 320,
+        "projected_output_request_indices": [0],
+        "batch_prefill_x_processed_ctx_sum": 96,
+    }

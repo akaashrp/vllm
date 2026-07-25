@@ -31,10 +31,11 @@ from vllm.v1.core.sched.interface import SchedulerInterface
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 from vllm.v1.core.sched.state_snapshot import (
+    InflightBatchSnapshot,
     RequestStateSnapshot,
+    SchedulerConfigSnapshot,
     SchedulerKVCacheSnapshot,
     SchedulerParallelSnapshot,
-    SchedulerConfigSnapshot,
     SchedulerStateSnapshot,
 )
 from vllm.v1.core.sched.utils import check_stop, remove_all
@@ -141,6 +142,9 @@ class Scheduler(SchedulerInterface):
             long_prefill_token_threshold=self.scheduler_config.long_prefill_token_threshold,
             chunked_prefill_enabled=self.scheduler_config.chunked_prefill_enabled,
             policy=self.scheduler_config.policy,
+            batch_time_feature_set=(
+                self.scheduler_config.simulation_batch_time_feature_set
+            ),
         )
         self._parallel_snapshot_template = SchedulerParallelSnapshot(
             decode_context_parallel_size=self.dcp_world_size
@@ -767,7 +771,7 @@ class Scheduler(SchedulerInterface):
             self.kv_event_publisher.publish(batch)
 
         self._update_after_schedule(scheduler_output)
-        self._emit_snapshot()
+        self._emit_snapshot(scheduler_output)
         return scheduler_output
 
     def _update_after_schedule(
@@ -1045,6 +1049,31 @@ class Scheduler(SchedulerInterface):
         batch_prefill_x_processed_ctx_sum = (
             scheduler_output.batch_prefill_x_processed_ctx_sum
         )
+        track_snapshot_projection = self._snapshot_consumer is not None
+        projected_output_request_ids = (
+            self._projected_output_request_ids(scheduler_output)
+            if track_snapshot_projection
+            else set()
+        )
+        projected_finished_request_ids: set[str] = set()
+        if projected_output_request_ids:
+            snapshot_base_reserve_tokens = self._snapshot_decode_reserve_base_tokens(
+                kv_usage=float(self.kv_cache_manager.usage),
+                num_waiting=len(self.waiting),
+            )
+            for req_id in projected_output_request_ids:
+                request = self.requests.get(req_id)
+                if request is None:
+                    continue
+                target = self._snapshot_output_target(
+                    request,
+                    snapshot_base_reserve_tokens=snapshot_base_reserve_tokens,
+                )
+                if request.num_output_tokens + 1 >= target:
+                    projected_finished_request_ids.add(req_id)
+        projection_invalidated = track_snapshot_projection and bool(
+            scheduler_output.scheduled_spec_decode_tokens
+        )
 
         failed_kv_load_req_ids = None
         if kv_connector_output and kv_connector_output.invalid_block_ids:
@@ -1064,12 +1093,14 @@ class Scheduler(SchedulerInterface):
             assert num_tokens_scheduled > 0
             if failed_kv_load_req_ids and req_id in failed_kv_load_req_ids:
                 # Skip requests that were recovered from KV load failure
+                projection_invalidated = True
                 continue
             request = self.requests.get(req_id)
             if request is None:
                 # The request is already finished. This can happen if the
                 # request is aborted while the model is executing it (e.g.,
                 # in pipeline parallelism).
+                projection_invalidated = True
                 continue
 
             req_index = model_runner_output.req_id_to_index[req_id]
@@ -1113,6 +1144,15 @@ class Scheduler(SchedulerInterface):
             if pooler_outputs:
                 pooler_output = pooler_outputs[req_index]
                 stopped = check_stop(request, self.max_model_len, pooler_output)
+
+            if track_snapshot_projection:
+                expected_output_count = (
+                    1 if req_id in projected_output_request_ids else 0
+                )
+                if len(new_token_ids) != expected_output_count:
+                    projection_invalidated = True
+                if stopped != (req_id in projected_finished_request_ids):
+                    projection_invalidated = True
 
             if stopped:
                 kv_transfer_params = self._free_request(request)
@@ -1175,6 +1215,12 @@ class Scheduler(SchedulerInterface):
         # KV Connector: update state for finished KV Transfers.
         if kv_connector_output:
             self._update_from_kv_xfer_finished(kv_connector_output)
+            if (
+                kv_connector_output.finished_sending
+                or kv_connector_output.finished_recving
+                or kv_connector_output.invalid_block_ids
+            ):
+                projection_invalidated = True
 
         # Create EngineCoreOutputs for all clients that have requests with
         # outputs in this step.
@@ -1223,6 +1269,11 @@ class Scheduler(SchedulerInterface):
                 # outputs this step.
                 engine_core_outputs[0] = eco = EngineCoreOutputs()
             eco.scheduler_stats = stats
+
+        if track_snapshot_projection and (
+            projection_invalidated or self.get_num_unfinished_requests() == 0
+        ):
+            self._emit_snapshot(force=True)
 
         return engine_core_outputs
 
@@ -1313,16 +1364,25 @@ class Scheduler(SchedulerInterface):
             self._snapshot_consumer_interval_s = interval_s
             self._next_snapshot_emit_time = time.monotonic()
 
-    def _emit_snapshot(self) -> None:
+    def _emit_snapshot(
+        self,
+        scheduler_output: SchedulerOutput | None = None,
+        *,
+        force: bool = False,
+    ) -> None:
         consumer = self._snapshot_consumer
         if consumer is None:
             return
         interval = self._snapshot_consumer_interval_s
         current_time = time.monotonic()
-        if interval is not None and current_time < self._next_snapshot_emit_time:
+        if (
+            not force
+            and interval is not None
+            and current_time < self._next_snapshot_emit_time
+        ):
             return
         snapshot_start = time.perf_counter()
-        snapshot = self._build_state_snapshot()
+        snapshot = self._build_state_snapshot(scheduler_output)
         snapshot_elapsed_ms = (time.perf_counter() - snapshot_start) * 1000.0
         snapshot.build_latency_ms = snapshot_elapsed_ms
         logger.debug(
@@ -1412,7 +1472,7 @@ class Scheduler(SchedulerInterface):
         if medium_congestion:
             return 0.75
         return 0.65
-    
+
     def _compute_adaptive_decode_reserve(
         self,
         *,
@@ -1448,7 +1508,73 @@ class Scheduler(SchedulerInterface):
         tail_tokens = self._decode_residual_quantile(tail_quantile)
         return max(0.0, floor_tokens, tail_tokens)
 
-    def _build_state_snapshot(self) -> SchedulerStateSnapshot:
+    def _projected_output_request_ids(
+        self,
+        scheduler_output: SchedulerOutput,
+    ) -> set[str]:
+        """Return requests expected to emit one token from this batch."""
+        projected: set[str] = set()
+        for request_id in scheduler_output.num_scheduled_tokens:
+            request = self.requests.get(request_id)
+            if (
+                request is not None
+                and request.sampling_params is not None
+                and request.num_computed_tokens == request.num_tokens
+            ):
+                projected.add(request_id)
+        return projected
+
+    def _snapshot_output_target(
+        self,
+        request: Request,
+        *,
+        snapshot_base_reserve_tokens: float,
+    ) -> int:
+        num_prompt_tokens = request.num_prompt_tokens
+        num_output_processed_tokens = request.num_output_tokens
+        predicted_target = None
+        if request.output_length_prediction is not None:
+            predicted_target = int(
+                math.ceil(request.output_length_prediction.mean_tokens)
+            )
+        reserve_anchor = (
+            predicted_target
+            if predicted_target is not None and predicted_target > 0
+            else num_output_processed_tokens
+        )
+        adaptive_reserve = self._compute_adaptive_decode_reserve(
+            predicted_target=int(reserve_anchor),
+            num_output_processed_tokens=int(num_output_processed_tokens),
+            snapshot_base_reserve_tokens=float(snapshot_base_reserve_tokens),
+        )
+        assert (
+            predicted_target is not None
+        ), "No output length prediction available for request"
+        if predicted_target > 0:
+            num_output_target_tokens = predicted_target + adaptive_reserve
+        else:
+            num_output_target_tokens = (
+                max(num_output_processed_tokens, request.max_tokens // 2) + 1
+            )
+        num_output_target_tokens = max(
+            num_output_target_tokens,
+            num_output_processed_tokens + 1,
+        )
+        decode_budget = max(self.max_model_len - num_prompt_tokens, 1)
+        num_output_target_tokens = min(
+            num_output_target_tokens,
+            max(request.max_tokens, num_output_processed_tokens + 1),
+            decode_budget,
+        )
+        assert (
+            num_output_target_tokens > num_output_processed_tokens
+        ), "target number of tokens must be greater than processed number of tokens"
+        return num_output_target_tokens
+
+    def _build_state_snapshot(
+        self,
+        scheduler_output: SchedulerOutput | None = None,
+    ) -> SchedulerStateSnapshot:
         self._snapshot_version += 1
         created_at = time.monotonic()
         requests: dict[str, RequestStateSnapshot] = {}
@@ -1462,7 +1588,19 @@ class Scheduler(SchedulerInterface):
                 f"Unsupported scheduling policy: {self.scheduler_config.policy}"
             )
 
-        running_request_ids = [req.request_id for req in self.running]
+        projected_output_request_ids = (
+            self._projected_output_request_ids(scheduler_output)
+            if scheduler_output is not None
+            and scheduler_output.total_num_scheduled_tokens > 0
+            else set()
+        )
+        running_request_ids: list[str] = []
+        projected_output_request_indices: list[int] = []
+        for request in self.running:
+            request_index = len(running_request_ids)
+            running_request_ids.append(request.request_id)
+            if request.request_id in projected_output_request_ids:
+                projected_output_request_indices.append(request_index)
         waiting_request_ids = [req.request_id for req in self.waiting]
         running_id_set = set(running_request_ids)
         waiting_id_set = set(waiting_request_ids)
@@ -1483,7 +1621,9 @@ class Scheduler(SchedulerInterface):
 
         for request_id, request in self.requests.items():
             kv_blocks = self.kv_cache_manager.get_blocks(request_id)
-            kv_block_counts = tuple(len(block_group) for block_group in kv_blocks.blocks)
+            kv_block_counts = tuple(
+                len(block_group) for block_group in kv_blocks.blocks
+            )
 
             num_prompt_tokens = request.num_prompt_tokens
             num_computed_tokens = request.num_computed_tokens
@@ -1493,52 +1633,31 @@ class Scheduler(SchedulerInterface):
             # might need to artificially ensure that num_computed_tokens and num_tokens
             # match expectations (we calculate num_tokens as num_prompt_tokens + decode_processed)
 
-            predicted_target = None
-            if request.output_length_prediction is not None:
-                predicted_target = int(
-                    math.ceil(request.output_length_prediction.mean_tokens)
-                )
-            reserve_anchor = (
-                predicted_target
-                if predicted_target is not None and predicted_target > 0
-                else num_output_processed_tokens
-            )
-            adaptive_reserve = self._compute_adaptive_decode_reserve(
-                predicted_target=int(reserve_anchor),
-                num_output_processed_tokens=int(num_output_processed_tokens),
+            num_output_target_tokens = self._snapshot_output_target(
+                request,
                 snapshot_base_reserve_tokens=float(snapshot_base_reserve_tokens),
             )
-            assert predicted_target is not None, "No output length prediction available for request"
-            if predicted_target is not None and predicted_target > 0:
-                num_output_target_tokens = predicted_target + adaptive_reserve
-            else:
-                num_output_target_tokens = (
-                    max(num_output_processed_tokens, request.max_tokens // 2) + 1
-                )
-            num_output_target_tokens = max(
-                num_output_target_tokens,
-                num_output_processed_tokens + 1,
-            )
-            decode_budget = max(self.max_model_len - num_prompt_tokens, 1)
-            num_output_target_tokens = min(
-                num_output_target_tokens,
-                max(request.max_tokens, num_output_processed_tokens + 1),
-                decode_budget,
-            )
 
-            assert num_output_target_tokens > num_output_processed_tokens, "target number of tokens must be greater than processed number of tokens"
-            assert num_output_target_tokens > 0, "target number of tokens must be positive"
-            assert request.num_tokens == num_prompt_tokens + num_output_processed_tokens, "total number of tokens so far mismatch"
+            assert (
+                num_output_target_tokens > 0
+            ), "target number of tokens must be positive"
+            assert request.num_tokens == (
+                num_prompt_tokens + num_output_processed_tokens
+            ), "total number of tokens so far mismatch"
 
             prefill_remaining = max(num_prompt_tokens - num_prompt_processed_tokens, 0)
-            decode_remaining = max(num_output_target_tokens - num_output_processed_tokens, 0)
+            decode_remaining = max(
+                num_output_target_tokens - num_output_processed_tokens, 0
+            )
             if request_id in running_id_set:
                 prefill_backlog_running += prefill_remaining
                 prefill_backlog_running_sq_sum += prefill_remaining * prefill_remaining
                 decode_backlog_total += decode_remaining
                 context_length = num_prompt_tokens + num_output_processed_tokens
                 running_context_length_sum_snapshot += context_length
-                running_context_length_sq_sum_snapshot += context_length * context_length
+                running_context_length_sq_sum_snapshot += (
+                    context_length * context_length
+                )
             elif request_id in waiting_id_set:
                 prefill_backlog_waiting += prefill_remaining
                 prefill_backlog_waiting_sq_sum += prefill_remaining * prefill_remaining
@@ -1557,7 +1676,8 @@ class Scheduler(SchedulerInterface):
                 max_tokens=request.max_tokens,
                 num_preemptions=request.num_preemptions,
                 num_cached_tokens=request.num_cached_tokens,
-                is_long_prompt=long_threshold > 0 and num_prompt_tokens >= long_threshold,
+                is_long_prompt=long_threshold > 0
+                and num_prompt_tokens >= long_threshold,
                 kv_block_counts=kv_block_counts,
             )
         prefill_backlog_total = prefill_backlog_running + prefill_backlog_waiting
@@ -1578,6 +1698,28 @@ class Scheduler(SchedulerInterface):
         )
         parallel_config_snapshot = replace(self._parallel_snapshot_template)
         scheduler_config_snapshot = replace(self._config_snapshot_template)
+        decode_reserve_tokens = max(
+            1,
+            int(math.ceil(snapshot_base_reserve_tokens)),
+        )
+        inflight_batch = None
+        if (
+            scheduler_output is not None
+            and scheduler_output.total_num_scheduled_tokens > 0
+        ):
+            inflight_batch = InflightBatchSnapshot(
+                batch_prefill_tokens=int(scheduler_output.batch_prefill_tokens),
+                batch_prefill_tokens_sq=int(scheduler_output.batch_prefill_tokens_sq),
+                batch_decode_tokens=int(scheduler_output.batch_decode_tokens),
+                batch_total_context_len=int(scheduler_output.batch_total_context_len),
+                batch_sq_sum_context_len=int(scheduler_output.batch_sq_sum_context_len),
+                projected_output_request_indices=tuple(
+                    projected_output_request_indices
+                ),
+                batch_prefill_x_processed_ctx_sum=int(
+                    scheduler_output.batch_prefill_x_processed_ctx_sum
+                ),
+            )
 
         return SchedulerStateSnapshot(
             version=self._snapshot_version,
@@ -1599,10 +1741,14 @@ class Scheduler(SchedulerInterface):
             prefill_backlog_total_tokens=int(prefill_backlog_total),
             prefill_backlog_total_sq_sum_tokens=int(prefill_backlog_total_sq_sum),
             decode_backlog_total_tokens=int(decode_backlog_total),
-            running_context_length_sum_snapshot=int(running_context_length_sum_snapshot),
+            running_context_length_sum_snapshot=int(
+                running_context_length_sum_snapshot
+            ),
             running_context_length_sq_sum_snapshot=int(
                 running_context_length_sq_sum_snapshot
             ),
+            decode_reserve_tokens=decode_reserve_tokens,
+            inflight_batch=inflight_batch,
         )
 
     def add_request(self, request: Request) -> None:

@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdint>
@@ -276,6 +277,7 @@ struct SchedulerConfigSnapshotNative {
   int64_t long_prefill_token_threshold = 0;
   bool chunked_prefill_enabled = false;
   std::string policy;
+  std::string batch_time_feature_set = "legacy";
 };
 
 struct SchedulerKVCacheSnapshotNative {
@@ -289,6 +291,16 @@ struct SchedulerKVCacheSnapshotNative {
 
 struct SchedulerParallelSnapshotNative {
   int64_t decode_context_parallel_size = 1;
+};
+
+struct InflightBatchSnapshotNative {
+  int64_t batch_prefill_tokens = 0;
+  int64_t batch_prefill_tokens_sq = 0;
+  int64_t batch_decode_tokens = 0;
+  int64_t batch_total_context_len = 0;
+  int64_t batch_sq_sum_context_len = 0;
+  int64_t batch_prefill_x_processed_ctx_sum = 0;
+  std::vector<int64_t> projected_output_request_indices;
 };
 
 struct RequestStateSnapshotNative {
@@ -330,7 +342,16 @@ struct SchedulerStateSnapshotNative {
   int64_t decode_backlog_total_tokens = 0;
   int64_t running_context_length_sum_snapshot = 0;
   int64_t running_context_length_sq_sum_snapshot = 0;
+  int64_t decode_reserve_tokens = 0;
+  std::optional<InflightBatchSnapshotNative> inflight_batch;
   double build_latency_ms = 0.0;
+};
+
+struct PendingDispatchNative {
+  std::string request_id;
+  int64_t prompt_tokens = 0;
+  double predicted_output_tokens = 0.0;
+  int64_t completion_cap = 0;
 };
 
 enum class SimulationStopModeNative {
@@ -362,13 +383,14 @@ class SimRequestState {
   int64_t num_tokens() const {
     return snapshot_.num_prompt_tokens + decode_processed_;
   }
+  int64_t num_prompt_tokens() const { return snapshot_.num_prompt_tokens; }
 
   int64_t num_computed_tokens() const { return num_computed_tokens_; }
   void set_num_computed_tokens(int64_t value) { num_computed_tokens_ = value; }
 
   int64_t prefill_remaining() const {
-    return std::max<int64_t>(
-        0, snapshot_.num_prompt_tokens - prefill_processed_);
+    return std::max<int64_t>(0,
+                             snapshot_.num_prompt_tokens - prefill_processed_);
   }
 
   int64_t decode_remaining() const {
@@ -385,8 +407,7 @@ class SimRequestState {
 
   void ensure_decode_backlog() {
     if (prefill_remaining() == 0 && decode_remaining() > 0) {
-      int64_t target_prefix =
-          snapshot_.num_prompt_tokens + decode_processed_;
+      int64_t target_prefix = snapshot_.num_prompt_tokens + decode_processed_;
       if (num_computed_tokens_ >= target_prefix) {
         num_computed_tokens_ = target_prefix - 1;
       }
@@ -400,8 +421,7 @@ class SimRequestState {
       prefill_processed_ += prefill_consumed;
       num_tokens -= prefill_consumed;
     }
-    int64_t decode_consumed =
-        std::min<int64_t>(num_tokens, decode_remaining());
+    int64_t decode_consumed = std::min<int64_t>(num_tokens, decode_remaining());
     if (decode_consumed > 0) {
       num_tokens -= decode_consumed;
     }
@@ -474,15 +494,17 @@ class SimulationContext {
  public:
   explicit SimulationContext(
       const SchedulerStateSnapshotNative& snapshot,
-      std::optional<std::string> probe_request_id = std::nullopt)
+      const std::vector<PendingDispatchNative>& pending_dispatches = {},
+      std::optional<int64_t> probe_prompt_tokens = std::nullopt,
+      bool collect_diagnostics = false)
       : snapshot_(snapshot),
-        probe_request_id_(std::move(probe_request_id)),
         kv_free_blocks_(snapshot.kv_cache_config.kv_cache_free_blocks),
         current_time_ms_(0.0),
         total_prefill_tokens_(0),
         total_decode_tokens_(0),
         num_batches_(0) {
-    requests_.reserve(snapshot.requests.size());
+    requests_.reserve(snapshot.requests.size() + pending_dispatches.size() +
+                      (probe_prompt_tokens.has_value() ? 1 : 0));
     for (const auto& entry : snapshot.requests) {
       requests_.emplace(entry.first, SimRequestState(entry.second));
       kv_allocations_[entry.first] =
@@ -504,8 +526,37 @@ class SimulationContext {
     }
     running_at_snapshot_ = snapshot.running_request_ids.size();
     queued_at_snapshot_ =
-        static_cast<int64_t>(snapshot.waiting_request_ids.size()) -
-        (probe_request_id_.has_value() ? 1 : 0);
+        static_cast<int64_t>(snapshot.waiting_request_ids.size());
+
+    double next_arrival = 0.0;
+    for (const auto& entry : snapshot.requests) {
+      next_arrival = std::max(next_arrival, entry.second.arrival_time);
+    }
+    for (const auto& pending : pending_dispatches) {
+      if (snapshot.requests.find(pending.request_id) !=
+          snapshot.requests.end()) {
+        observed_pending_request_ids_.push_back(pending.request_id);
+        continue;
+      }
+      RequestStateSnapshotNative request =
+          BuildSyntheticRequest(pending.request_id, pending.prompt_tokens,
+                                pending.predicted_output_tokens,
+                                pending.completion_cap, ++next_arrival);
+      add_waiting_request(std::move(request));
+      ++overlay_request_count_;
+      if (collect_diagnostics) {
+        overlay_request_ids_.push_back(pending.request_id);
+      }
+      ++queued_at_snapshot_;
+    }
+    if (probe_prompt_tokens.has_value()) {
+      probe_request_id_ = std::string(kProbeRequestId);
+      RequestStateSnapshotNative probe = BuildSyntheticRequest(
+          kProbeRequestId, *probe_prompt_tokens, 0.0, 1, ++next_arrival);
+      probe.num_output_target_tokens = 1;
+      probe.max_tokens = 1;
+      add_waiting_request(std::move(probe));
+    }
   }
 
   const SchedulerStateSnapshotNative& snapshot() const { return snapshot_; }
@@ -530,6 +581,13 @@ class SimulationContext {
   const std::optional<std::string>& probe_request_id() const {
     return probe_request_id_;
   }
+  const std::vector<std::string>& overlay_request_ids() const {
+    return overlay_request_ids_;
+  }
+  std::vector<std::string> take_observed_pending_request_ids() {
+    return std::move(observed_pending_request_ids_);
+  }
+  int64_t overlay_request_count() const { return overlay_request_count_; }
 
   int64_t visible_running_size() const {
     int64_t total = 0;
@@ -563,8 +621,44 @@ class SimulationContext {
     return find_request(request_id);
   }
 
+  void materialize_projected_outputs(
+      std::vector<std::string>* materialized = nullptr,
+      std::vector<std::string>* finished = nullptr) {
+    if (!snapshot_.inflight_batch.has_value()) {
+      return;
+    }
+    for (int64_t index :
+         snapshot_.inflight_batch->projected_output_request_indices) {
+      if (index < 0 ||
+          static_cast<size_t>(index) >= snapshot_.running_request_ids.size()) {
+        throw std::runtime_error(
+            "Inflight projected-output request index is out of range");
+      }
+      const std::string& request_id =
+          snapshot_.running_request_ids[static_cast<size_t>(index)];
+      SimRequestState* request = find_request(request_id);
+      if (request == nullptr || request->decode_remaining() <= 0) {
+        continue;
+      }
+      request->add_decode_processed(1);
+      if (materialized != nullptr) {
+        materialized->push_back(request_id);
+      }
+      if (request->is_finished()) {
+        request->mark_finished(current_time_ms_);
+        free_request_blocks(*request);
+        running_.erase(std::remove(running_.begin(), running_.end(), request),
+                       running_.end());
+        if (finished != nullptr) {
+          finished->push_back(request_id);
+        }
+      }
+    }
+  }
+
   int64_t num_kv_groups() const {
-    return static_cast<int64_t>(snapshot_.kv_cache_config.kv_cache_groups.size());
+    return static_cast<int64_t>(
+        snapshot_.kv_cache_config.kv_cache_groups.size());
   }
 
   int64_t block_size() const { return snapshot_.kv_cache_config.block_size; }
@@ -609,12 +703,11 @@ class SimulationContext {
   }
 
   std::optional<std::vector<int64_t>> allocate_slots(
-      SimRequestState& req,
-      int64_t num_new_tokens,
+      SimRequestState& req, int64_t num_new_tokens,
       int64_t /*num_new_computed_tokens*/ = 0,
-      const std::vector<std::vector<int64_t>>* /*new_computed_blocks*/ = nullptr,
-      int64_t /*num_lookahead_tokens*/ = 0,
-      bool /*delay_cache_blocks*/ = false,
+      const std::vector<std::vector<int64_t>>* /*new_computed_blocks*/ =
+          nullptr,
+      int64_t /*num_lookahead_tokens*/ = 0, bool /*delay_cache_blocks*/ = false,
       int64_t /*num_encoder_tokens*/ = 0) {
     int64_t block_size = this->block_size();
     if (block_size <= 0) {
@@ -631,8 +724,7 @@ class SimulationContext {
     std::fill_n(additional.begin(), required_size, int64_t{0});
     for (int64_t i = 0; i < group_count; ++i) {
       size_t idx = static_cast<size_t>(i);
-      required[idx] =
-          (total_tokens_after + block_size - 1) / block_size;
+      required[idx] = (total_tokens_after + block_size - 1) / block_size;
     }
     int64_t additional_total = 0;
     for (int64_t i = 0; i < group_count; ++i) {
@@ -667,8 +759,7 @@ class SimulationContext {
     int64_t additional_total = 0;
     for (int64_t i = 0; i < group_count; ++i) {
       size_t idx = static_cast<size_t>(i);
-      required[idx] =
-          (total_tokens_after + block_size - 1) / block_size;
+      required[idx] = (total_tokens_after + block_size - 1) / block_size;
       additional_total +=
           std::max<int64_t>(0, required[idx] - current_blocks[idx]);
     }
@@ -679,6 +770,55 @@ class SimulationContext {
   }
 
  private:
+  RequestStateSnapshotNative BuildSyntheticRequest(
+      const std::string& request_id, int64_t prompt_tokens,
+      double predicted_output_tokens, int64_t completion_cap,
+      double arrival_time) const {
+    RequestStateSnapshotNative request;
+    request.request_id = request_id;
+    request.status = "WAITING";
+    request.priority = 0;
+    request.arrival_time = arrival_time;
+    request.num_prompt_tokens = std::max<int64_t>(0, prompt_tokens);
+    request.num_computed_tokens = 0;
+    request.num_prompt_processed_tokens = 0;
+    request.num_output_processed_tokens = 0;
+    request.num_preemptions = 0;
+    request.num_cached_tokens = 0;
+    request.is_long_prompt =
+        snapshot_.config.long_prefill_token_threshold > 0 &&
+        request.num_prompt_tokens >
+            snapshot_.config.long_prefill_token_threshold;
+    const int64_t model_cap = std::max<int64_t>(
+        1, snapshot_.config.max_model_len - request.num_prompt_tokens);
+    request.max_tokens =
+        completion_cap > 0 ? std::min(completion_cap, model_cap) : model_cap;
+    int64_t predicted_target =
+        predicted_output_tokens > 0.0
+            ? static_cast<int64_t>(std::ceil(predicted_output_tokens))
+            : 1;
+    request.num_output_target_tokens = std::min<int64_t>(
+        request.max_tokens,
+        std::max<int64_t>(
+            1, predicted_target +
+                   std::max<int64_t>(1, snapshot_.decode_reserve_tokens)));
+    request.kv_block_counts.assign(
+        snapshot_.kv_cache_config.kv_cache_groups.size(), 0);
+    return request;
+  }
+
+  void add_waiting_request(RequestStateSnapshotNative request) {
+    const std::string request_id = request.request_id;
+    auto [it, inserted] =
+        requests_.emplace(request_id, SimRequestState(request));
+    if (!inserted) {
+      throw std::runtime_error("Duplicate simulated request ID: " + request_id);
+    }
+    kv_allocations_.emplace(request_id,
+                            std::vector<int64_t>(num_kv_groups(), 0));
+    waiting_.push_back(&it->second);
+  }
+
   SimRequestState* find_request(const std::string& request_id) {
     auto it = requests_.find(request_id);
     if (it == requests_.end()) {
@@ -687,7 +827,7 @@ class SimulationContext {
     return &it->second;
   }
 
-  const SchedulerStateSnapshotNative snapshot_;
+  const SchedulerStateSnapshotNative& snapshot_;
   std::unordered_map<std::string, SimRequestState> requests_;
   std::vector<SimRequestState*> running_;
   std::deque<SimRequestState*> waiting_;
@@ -700,6 +840,9 @@ class SimulationContext {
   int64_t queued_at_snapshot_ = 0;
   int64_t running_at_snapshot_ = 0;
   std::optional<std::string> probe_request_id_;
+  int64_t overlay_request_count_ = 0;
+  std::vector<std::string> overlay_request_ids_;
+  std::vector<std::string> observed_pending_request_ids_;
   std::vector<int64_t> block_requirement_scratch_;
   std::vector<int64_t> block_additional_scratch_;
 
@@ -722,6 +865,21 @@ struct SimulationMetadataNative {
   int64_t total_prefill_tokens = 0;
   int64_t total_decode_tokens = 0;
   double estimated_wait_ms = 0.0;
+};
+
+struct SimulationDiagnosticsNative {
+  double inflight_full_batch_ms = 0.0;
+  double inflight_residual_batch_ms = 0.0;
+  std::vector<std::string> overlay_request_ids;
+  std::vector<std::string> materialized_projected_output_request_ids;
+  std::vector<std::string> projected_finished_request_ids;
+};
+
+struct SimulationRunNative {
+  SimulationMetadataNative metadata;
+  int64_t effective_num_requests = 0;
+  std::vector<std::string> observed_pending_request_ids;
+  SimulationDiagnosticsNative diagnostics;
 };
 
 struct SimulationOutcome {
@@ -971,6 +1129,52 @@ static py::dict MetadataToPyDict(
   return dict;
 }
 
+static py::dict DiagnosticsToPyDict(
+    const SimulationDiagnosticsNative& diagnostics) {
+  py::dict dict;
+  dict["inflight_full_batch_ms"] = diagnostics.inflight_full_batch_ms;
+  dict["inflight_residual_batch_ms"] = diagnostics.inflight_residual_batch_ms;
+  dict["overlay_count"] =
+      static_cast<int64_t>(diagnostics.overlay_request_ids.size());
+  dict["overlay_request_ids"] = diagnostics.overlay_request_ids;
+  dict["materialized_projected_output_request_ids"] =
+      diagnostics.materialized_projected_output_request_ids;
+  dict["projected_finished_request_ids"] =
+      diagnostics.projected_finished_request_ids;
+  return dict;
+}
+
+static std::vector<PendingDispatchNative> ParsePendingDispatches(
+    const py::iterable& values) {
+  std::vector<PendingDispatchNative> pending;
+  std::unordered_set<std::string> request_ids;
+  for (const py::handle& item : values) {
+    py::tuple descriptor = py::cast<py::tuple>(item);
+    if (descriptor.size() != 4) {
+      throw std::runtime_error(
+          "Pending dispatch descriptors must contain four fields");
+    }
+    PendingDispatchNative parsed;
+    parsed.request_id = py::cast<std::string>(descriptor[0]);
+    parsed.prompt_tokens = py::cast<int64_t>(descriptor[1]);
+    parsed.predicted_output_tokens = py::cast<double>(descriptor[2]);
+    parsed.completion_cap = py::cast<int64_t>(descriptor[3]);
+    if (parsed.request_id.empty()) {
+      throw std::runtime_error("Pending dispatch request ID must not be empty");
+    }
+    if (parsed.prompt_tokens < 0 || parsed.completion_cap <= 0 ||
+        !std::isfinite(parsed.predicted_output_tokens)) {
+      throw std::runtime_error("Invalid pending dispatch descriptor");
+    }
+    if (!request_ids.insert(parsed.request_id).second) {
+      throw std::runtime_error("Duplicate pending dispatch request ID: " +
+                               parsed.request_id);
+    }
+    pending.push_back(std::move(parsed));
+  }
+  return pending;
+}
+
 static SimulationStopModeNative ParseStopMode(
     std::optional<std::string> stop_mode,
     SimulationStopModeNative default_mode) {
@@ -992,37 +1196,6 @@ static SimulationStopModeNative ParseStopMode(
   throw std::runtime_error("Unknown simulation stop mode: " + *stop_mode);
 }
 
-static SchedulerStateSnapshotNative BuildProbeSnapshotNative(
-    const SchedulerStateSnapshotNative& snapshot,
-    int64_t prompt_tokens) {
-  SchedulerStateSnapshotNative probe_snapshot = snapshot;
-  RequestStateSnapshotNative probe_request;
-  probe_request.request_id = kProbeRequestId;
-  probe_request.status = "WAITING";
-  probe_request.priority = 0;
-  double max_arrival = 0.0;
-  for (const auto& entry : snapshot.requests) {
-    max_arrival = std::max(max_arrival, entry.second.arrival_time);
-  }
-  probe_request.arrival_time = max_arrival + 1.0;
-  probe_request.num_prompt_tokens = std::max<int64_t>(0, prompt_tokens);
-  probe_request.num_computed_tokens = 0;
-  probe_request.num_output_target_tokens = 1;
-  probe_request.num_prompt_processed_tokens = 0;
-  probe_request.num_output_processed_tokens = 0;
-  probe_request.max_tokens = 1;
-  probe_request.num_preemptions = 0;
-  probe_request.num_cached_tokens = 0;
-  probe_request.is_long_prompt = false;
-  probe_request.kv_block_counts.assign(
-      snapshot.kv_cache_config.kv_cache_groups.size(), 0);
-
-  probe_snapshot.requests[kProbeRequestId] = probe_request;
-  probe_snapshot.waiting_request_ids.push_back(kProbeRequestId);
-  probe_snapshot.num_waiting += 1;
-  return probe_snapshot;
-}
-
 template <typename Container>
 void RemoveAll(Container& container,
                const std::vector<SimRequestState*>& targets) {
@@ -1033,13 +1206,13 @@ void RemoveAll(Container& container,
   removal_scratch.assign(targets.begin(), targets.end());
   std::sort(removal_scratch.begin(), removal_scratch.end());
 
-  container.erase(
-      std::remove_if(container.begin(), container.end(),
-                     [&](SimRequestState* item) {
-                       return std::binary_search(removal_scratch.begin(),
-                                                 removal_scratch.end(), item);
-                     }),
-      container.end());
+  container.erase(std::remove_if(container.begin(), container.end(),
+                                 [&](SimRequestState* item) {
+                                   return std::binary_search(
+                                       removal_scratch.begin(),
+                                       removal_scratch.end(), item);
+                                 }),
+                  container.end());
 }
 
 struct BatchBuildOutput {
@@ -1047,9 +1220,11 @@ struct BatchBuildOutput {
   std::vector<int64_t> batch_tokens;
   int64_t sum_context_length = 0;
   int64_t sum_sq_tokens = 0;
+  int64_t prefill_x_processed_ctx_sum = 0;
 };
 
-static BatchBuildOutput BuildNextBatch(SimulationContext& state) {
+static BatchBuildOutput BuildNextBatch(SimulationContext& state,
+                                       bool use_prefill_cross_term) {
   const auto& config = state.snapshot().config;
   BatchBuildOutput output;
   auto& batch_requests = output.batch_requests;
@@ -1158,6 +1333,15 @@ static BatchBuildOutput BuildNextBatch(SimulationContext& state) {
     int64_t request_tokens = request->num_tokens();
     output.sum_context_length += request_tokens;
     output.sum_sq_tokens += request_tokens * request_tokens;
+    if (use_prefill_cross_term) {
+      const int64_t processed_ctx = std::min(
+          request->num_prompt_tokens(), request->num_computed_tokens());
+      const int64_t prefill_tokens = std::max<int64_t>(
+          0, std::min(request->num_prompt_tokens(),
+                      request->num_computed_tokens() + num_new_tokens) -
+                 processed_ctx);
+      output.prefill_x_processed_ctx_sum += prefill_tokens * processed_ctx;
+    }
   }
 
   std::deque<SimRequestState*> skipped_waiting_requests;
@@ -1261,6 +1445,15 @@ static BatchBuildOutput BuildNextBatch(SimulationContext& state) {
       int64_t request_tokens = request->num_tokens();
       output.sum_context_length += request_tokens;
       output.sum_sq_tokens += request_tokens * request_tokens;
+      if (use_prefill_cross_term) {
+        const int64_t processed_ctx = std::min(
+            request->num_prompt_tokens(), request->num_computed_tokens());
+        const int64_t prefill_tokens = std::max<int64_t>(
+            0, std::min(request->num_prompt_tokens(),
+                        request->num_computed_tokens() + num_new_tokens) -
+                   processed_ctx);
+        output.prefill_x_processed_ctx_sum += prefill_tokens * processed_ctx;
+      }
     }
   }
 
@@ -1378,48 +1571,102 @@ static double EstimateBatchTime(int64_t num_prefill_tokens,
                                 int64_t num_prefill_sq_sum,
                                 int64_t num_decode_tokens,
                                 int64_t sum_context_length,
-                                int64_t sum_sq_tokens,
+                                int64_t context_feature_value,
                                 double intercept,
                                 double prefill_coeff,
                                 double prefill_sq_coeff,
                                 double decode_coeff,
                                 double sum_coeff,
-                                double sum_sq_coeff) {
+                                double context_feature_coeff) {
   if (num_prefill_tokens <= 0 && num_decode_tokens <= 0) {
     throw std::runtime_error("Batch must have at least one token");
   }
   return (intercept + (prefill_coeff * num_prefill_tokens) +
           (prefill_sq_coeff * num_prefill_sq_sum) +
           (decode_coeff * num_decode_tokens) +
-          (sum_coeff * sum_context_length) + (sum_sq_coeff * sum_sq_tokens)) *
+          (sum_coeff * sum_context_length) +
+          (context_feature_coeff * context_feature_value)) *
          1000;
 }
 
-static SimulationMetadataNative RunSimulationNative(
-    const SchedulerStateSnapshotNative& snapshot,
-    double intercept,
-    double prefill_coeff,
-    double prefill_sq_coeff,
-    double decode_coeff,
-    double sum_coeff,
-    double sum_sq_coeff,
-    std::optional<int64_t> prompt_tokens_override = std::nullopt,
-    SimulationStopModeNative stop_mode = SimulationStopModeNative::kDrain) {
-  SchedulerStateSnapshotNative simulation_snapshot = snapshot;
-  std::optional<std::string> probe_request_id = std::nullopt;
-  if (prompt_tokens_override.has_value()) {
-    simulation_snapshot =
-        BuildProbeSnapshotNative(snapshot, *prompt_tokens_override);
-    probe_request_id = std::string(kProbeRequestId);
+static bool UsesPrefillCrossTerm(const std::string& feature_set) {
+  if (feature_set == "legacy") {
+    return false;
   }
-  SimulationContext state(simulation_snapshot, probe_request_id);
-  SimRequestState* probe_request =
-      probe_request_id.has_value() ? state.get_request(*probe_request_id) : nullptr;
+  if (feature_set == "cross_term") {
+    return true;
+  }
+  throw std::runtime_error("Unsupported batch-time feature set: " +
+                           feature_set);
+}
+
+static SimulationRunNative RunSimulationNative(
+    const SchedulerStateSnapshotNative& snapshot, double intercept,
+    double prefill_coeff, double prefill_sq_coeff, double decode_coeff,
+    double sum_coeff, double sum_sq_coeff,
+    std::optional<int64_t> prompt_tokens_override = std::nullopt,
+    SimulationStopModeNative stop_mode = SimulationStopModeNative::kDrain,
+    const std::vector<PendingDispatchNative>& pending_dispatches = {},
+    std::optional<double> simulation_now = std::nullopt,
+    bool collect_diagnostics = false) {
+  if (!simulation_now.has_value()) {
+    simulation_now = std::chrono::duration<double>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count();
+  }
+  SimulationContext state(snapshot, pending_dispatches, prompt_tokens_override,
+                          collect_diagnostics);
+  SimulationRunNative result;
+  const bool use_prefill_cross_term =
+      UsesPrefillCrossTerm(snapshot.config.batch_time_feature_set);
+  result.effective_num_requests = static_cast<int64_t>(
+      snapshot.requests.size() + state.overlay_request_count());
+  result.observed_pending_request_ids =
+      state.take_observed_pending_request_ids();
+  if (collect_diagnostics) {
+    result.diagnostics.overlay_request_ids = state.overlay_request_ids();
+  }
+
+  if (snapshot.inflight_batch.has_value()) {
+    const auto& inflight = *snapshot.inflight_batch;
+    const double full_batch_ms = std::max(
+        0.0,
+        EstimateBatchTime(
+            inflight.batch_prefill_tokens, inflight.batch_prefill_tokens_sq,
+            inflight.batch_decode_tokens, inflight.batch_total_context_len,
+            use_prefill_cross_term
+                ? inflight.batch_prefill_x_processed_ctx_sum
+                : inflight.batch_sq_sum_context_len,
+            intercept, prefill_coeff,
+            prefill_sq_coeff, decode_coeff, sum_coeff, sum_sq_coeff));
+    const double elapsed_ms =
+        std::max(0.0, (*simulation_now - snapshot.created_at -
+                       snapshot.build_latency_ms / 1000.0) *
+                          1000.0);
+    const double residual_ms = std::max(0.0, full_batch_ms - elapsed_ms);
+    if (collect_diagnostics) {
+      result.diagnostics.inflight_full_batch_ms = full_batch_ms;
+      result.diagnostics.inflight_residual_batch_ms = residual_ms;
+    }
+    state.current_time_ms() = residual_ms;
+    state.materialize_projected_outputs(
+        collect_diagnostics
+            ? &result.diagnostics.materialized_projected_output_request_ids
+            : nullptr,
+        collect_diagnostics
+            ? &result.diagnostics.projected_finished_request_ids
+            : nullptr);
+  }
+
+  const std::optional<std::string>& probe_request_id = state.probe_request_id();
+  SimRequestState* probe_request = probe_request_id.has_value()
+                                       ? state.get_request(*probe_request_id)
+                                       : nullptr;
   int idle_ticks = 0;
   const int max_idle_ticks = 4;
 
   while (true) {
-    auto batch = BuildNextBatch(state);
+    auto batch = BuildNextBatch(state, use_prefill_cross_term);
     if (batch.batch_requests.empty()) {
       if (stop_mode == SimulationStopModeNative::kDrain &&
           state.running().empty() && state.waiting().empty()) {
@@ -1451,9 +1698,11 @@ static SimulationMetadataNative RunSimulationNative(
         ApplyBatchResultNative(state, batch.batch_requests, batch.batch_tokens);
     double batch_time = EstimateBatchTime(
         apply_result.total_prefill, apply_result.total_prefill_sq_sum,
-        apply_result.total_decode, batch.sum_context_length, batch.sum_sq_tokens,
-        intercept, prefill_coeff, prefill_sq_coeff, decode_coeff, sum_coeff,
-        sum_sq_coeff);
+        apply_result.total_decode, batch.sum_context_length,
+        use_prefill_cross_term ? batch.prefill_x_processed_ctx_sum
+                               : batch.sum_sq_tokens,
+        intercept, prefill_coeff, prefill_sq_coeff,
+        decode_coeff, sum_coeff, sum_sq_coeff);
     double end_time = start_time + batch_time;
 
     for (SimRequestState* req : apply_result.prefill_done) {
@@ -1478,7 +1727,7 @@ static SimulationMetadataNative RunSimulationNative(
     }
   }
 
-  SimulationMetadataNative metadata;
+  SimulationMetadataNative& metadata = result.metadata;
   metadata.num_batches = state.num_batches_value();
   metadata.num_running = state.visible_running_size();
   metadata.num_waiting = state.visible_waiting_size();
@@ -1492,12 +1741,13 @@ static SimulationMetadataNative RunSimulationNative(
           probe_request->first_scheduled_time_ms().value_or(0.0);
     } else {
       metadata.estimated_wait_ms =
-          probe_request->prefill_done_time_ms().value_or(state.current_time_ms());
+          probe_request->prefill_done_time_ms().value_or(
+              state.current_time_ms());
     }
   } else {
     metadata.estimated_wait_ms = state.current_time_ms();
   }
-  return metadata;
+  return result;
 }
 
 static const MsgpackValue& RequireKind(const MsgpackValue& value,
@@ -1633,6 +1883,10 @@ static SchedulerConfigSnapshotNative ParseConfig(const MsgpackValue& value) {
       ToBool(GetMapValue(value, "chunked_prefill_enabled"),
              "chunked_prefill_enabled");
   config.policy = ToString(GetMapValue(value, "policy"), "policy");
+  if (const auto* field = FindMapValue(value, "batch_time_feature_set")) {
+    config.batch_time_feature_set =
+        ToString(*field, "batch_time_feature_set");
+  }
   return config;
 }
 
@@ -1665,6 +1919,32 @@ static SchedulerParallelSnapshotNative ParseParallelConfig(
       ToInt(GetMapValue(value, "decode_context_parallel_size"),
             "decode_context_parallel_size");
   return parallel;
+}
+
+static InflightBatchSnapshotNative ParseInflightBatch(
+    const MsgpackValue& value) {
+  RequireKind(value, MsgpackValue::Kind::Map, "inflight_batch");
+  InflightBatchSnapshotNative batch;
+  batch.batch_prefill_tokens =
+      ToInt(GetMapValue(value, "batch_prefill_tokens"), "batch_prefill_tokens");
+  batch.batch_prefill_tokens_sq = ToInt(
+      GetMapValue(value, "batch_prefill_tokens_sq"), "batch_prefill_tokens_sq");
+  batch.batch_decode_tokens =
+      ToInt(GetMapValue(value, "batch_decode_tokens"), "batch_decode_tokens");
+  batch.batch_total_context_len = ToInt(
+      GetMapValue(value, "batch_total_context_len"), "batch_total_context_len");
+  batch.batch_sq_sum_context_len =
+      ToInt(GetMapValue(value, "batch_sq_sum_context_len"),
+            "batch_sq_sum_context_len");
+  if (const auto* field =
+          FindMapValue(value, "batch_prefill_x_processed_ctx_sum")) {
+    batch.batch_prefill_x_processed_ctx_sum =
+        ToInt(*field, "batch_prefill_x_processed_ctx_sum");
+  }
+  batch.projected_output_request_indices =
+      ToIntVector(GetMapValue(value, "projected_output_request_indices"),
+                  "projected_output_request_indices");
+  return batch;
 }
 
 static RequestStateSnapshotNative ParseRequestSnapshot(
@@ -1780,6 +2060,13 @@ static SchedulerStateSnapshotNative ParseSchedulerSnapshot(
     snapshot.running_context_length_sq_sum_snapshot =
         ToInt(*field, "running_context_length_sq_sum_snapshot");
   }
+  if (const auto* field = FindMapValue(value, "decode_reserve_tokens")) {
+    snapshot.decode_reserve_tokens = ToInt(*field, "decode_reserve_tokens");
+  }
+  if (const auto* field = FindMapValue(value, "inflight_batch");
+      field != nullptr && field->kind != MsgpackValue::Kind::Null) {
+    snapshot.inflight_batch = ParseInflightBatch(*field);
+  }
   snapshot.build_latency_ms =
       ToDouble(GetMapValue(value, "build_latency_ms"), "build_latency_ms");
   return snapshot;
@@ -1819,6 +2106,7 @@ static py::dict ToPyDict(const SchedulerConfigSnapshotNative& config) {
       config.long_prefill_token_threshold;
   dict["chunked_prefill_enabled"] = config.chunked_prefill_enabled;
   dict["policy"] = config.policy;
+  dict["batch_time_feature_set"] = config.batch_time_feature_set;
   return dict;
 }
 
@@ -1839,8 +2127,21 @@ static py::dict ToPyDict(const SchedulerKVCacheSnapshotNative& kv) {
 
 static py::dict ToPyDict(const SchedulerParallelSnapshotNative& parallel) {
   py::dict dict;
-  dict["decode_context_parallel_size"] =
-      parallel.decode_context_parallel_size;
+  dict["decode_context_parallel_size"] = parallel.decode_context_parallel_size;
+  return dict;
+}
+
+static py::dict ToPyDict(const InflightBatchSnapshotNative& batch) {
+  py::dict dict;
+  dict["batch_prefill_tokens"] = batch.batch_prefill_tokens;
+  dict["batch_prefill_tokens_sq"] = batch.batch_prefill_tokens_sq;
+  dict["batch_decode_tokens"] = batch.batch_decode_tokens;
+  dict["batch_total_context_len"] = batch.batch_total_context_len;
+  dict["batch_sq_sum_context_len"] = batch.batch_sq_sum_context_len;
+  dict["batch_prefill_x_processed_ctx_sum"] =
+      batch.batch_prefill_x_processed_ctx_sum;
+  dict["projected_output_request_indices"] =
+      ToPyIntList(batch.projected_output_request_indices);
   return dict;
 }
 
@@ -1897,6 +2198,12 @@ static py::dict ToPyDict(const SchedulerStateSnapshotNative& snapshot) {
       snapshot.running_context_length_sum_snapshot;
   dict["running_context_length_sq_sum_snapshot"] =
       snapshot.running_context_length_sq_sum_snapshot;
+  dict["decode_reserve_tokens"] = snapshot.decode_reserve_tokens;
+  if (snapshot.inflight_batch.has_value()) {
+    dict["inflight_batch"] = ToPyDict(*snapshot.inflight_batch);
+  } else {
+    dict["inflight_batch"] = py::none();
+  }
   dict["build_latency_ms"] = snapshot.build_latency_ms;
   return dict;
 }
@@ -1986,25 +2293,67 @@ class SchedulerSimulationWorkerStub {
                           snapshot->build_latency_ms);
   }
 
+  py::object snapshot_summary_on_latest_snapshot(
+      py::iterable pending_dispatches, int64_t minimum_snapshot_version,
+      int64_t timeout_ms) {
+    auto pending = ParsePendingDispatches(pending_dispatches);
+    std::shared_ptr<const SchedulerStateSnapshotNative> snapshot;
+    std::vector<std::string> observed;
+    int64_t effective_num_requests = 0;
+    {
+      py::gil_scoped_release release;
+      snapshot = WaitForParsedSnapshot(minimum_snapshot_version, timeout_ms);
+      if (snapshot) {
+        effective_num_requests =
+            static_cast<int64_t>(snapshot->requests.size());
+        for (const auto& descriptor : pending) {
+          if (snapshot->requests.find(descriptor.request_id) !=
+              snapshot->requests.end()) {
+            observed.push_back(descriptor.request_id);
+          } else {
+            ++effective_num_requests;
+          }
+        }
+      }
+    }
+    if (!snapshot) {
+      return py::none();
+    }
+    return py::make_tuple(snapshot->version, snapshot->created_at,
+                          effective_num_requests, snapshot->build_latency_ms,
+                          observed);
+  }
+
   py::dict run_simulation_for_test(
       py::bytes snapshot_bytes,
       std::optional<int64_t> prompt_tokens = std::nullopt,
-      std::optional<std::string> stop_mode = std::nullopt) const {
+      std::optional<std::string> stop_mode = std::nullopt,
+      py::iterable pending_dispatches = py::tuple(),
+      std::optional<double> simulation_now = std::nullopt) const {
     std::string buffer = snapshot_bytes;
+    auto pending = ParsePendingDispatches(pending_dispatches);
     MsgpackParser parser(buffer.data(), buffer.size());
     auto snapshot = ParseSchedulerSnapshot(parser.parse());
     try {
-      auto parsed_stop_mode = ParseStopMode(
-          stop_mode,
-          prompt_tokens.has_value()
-              ? SimulationStopModeNative::kPrefillDone
-              : SimulationStopModeNative::kDrain);
-      auto metadata = RunSimulationNative(snapshot, intercept_,
-                                          prefill_coeff_, prefill_sq_coeff_,
-                                          decode_coeff_, sum_coeff_,
-                                          sum_sq_coeff_, prompt_tokens,
-                                          parsed_stop_mode);
-      return MetadataToPyDict(metadata);
+      auto parsed_stop_mode =
+          ParseStopMode(stop_mode, prompt_tokens.has_value()
+                                       ? SimulationStopModeNative::kPrefillDone
+                                       : SimulationStopModeNative::kDrain);
+      SimulationRunNative result;
+      {
+        py::gil_scoped_release release;
+        result = RunSimulationNative(snapshot, intercept_, prefill_coeff_,
+                                     prefill_sq_coeff_, decode_coeff_,
+                                     sum_coeff_, sum_sq_coeff_, prompt_tokens,
+                                     parsed_stop_mode, pending, simulation_now,
+                                     true);
+      }
+      py::dict output = MetadataToPyDict(result.metadata);
+      output.attr("update")(DiagnosticsToPyDict(result.diagnostics));
+      output["effective_num_requests"] = result.effective_num_requests;
+      output["observed_pending_request_ids"] =
+          result.observed_pending_request_ids;
+      return output;
     } catch (const std::exception& e) {
       throw std::runtime_error(std::string("Scheduler simulation failed: ") +
                                e.what());
@@ -2015,33 +2364,39 @@ class SchedulerSimulationWorkerStub {
   }
 
   py::object run_simulation_on_latest_snapshot(
-      int64_t prompt_tokens,
-      std::optional<std::string> stop_mode = std::nullopt) const {
+      int64_t prompt_tokens, std::optional<std::string> stop_mode,
+      py::iterable pending_dispatches, int64_t minimum_snapshot_version,
+      int64_t timeout_ms) {
     if (prompt_tokens < 0) {
       throw std::runtime_error("prompt_tokens must be >= 0");
     }
 
+    auto pending = ParsePendingDispatches(pending_dispatches);
     std::shared_ptr<const SchedulerStateSnapshotNative> snapshot;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      snapshot = parsed_snapshot_;
-    }
-    if (!snapshot) {
-      return py::none();
-    }
-
-    auto run_start = std::chrono::steady_clock::now();
-    double simulation_timestamp =
-        std::chrono::duration<double>(run_start.time_since_epoch()).count();
-
-    SimulationMetadataNative metadata;
+    SimulationRunNative result;
+    double simulation_timestamp = 0.0;
+    double sim_latency_ms = 0.0;
     try {
-      auto parsed_stop_mode = ParseStopMode(
-          stop_mode, SimulationStopModeNative::kPrefillDone);
-      metadata =
-          RunSimulationNative(*snapshot, intercept_, prefill_coeff_,
-                              prefill_sq_coeff_, decode_coeff_, sum_coeff_,
-                              sum_sq_coeff_, prompt_tokens, parsed_stop_mode);
+      auto parsed_stop_mode =
+          ParseStopMode(stop_mode, SimulationStopModeNative::kPrefillDone);
+      {
+        py::gil_scoped_release release;
+        snapshot = WaitForParsedSnapshot(minimum_snapshot_version, timeout_ms);
+        if (snapshot) {
+          auto run_start = std::chrono::steady_clock::now();
+          simulation_timestamp =
+              std::chrono::duration<double>(run_start.time_since_epoch())
+                  .count();
+          result = RunSimulationNative(
+              *snapshot, intercept_, prefill_coeff_, prefill_sq_coeff_,
+              decode_coeff_, sum_coeff_, sum_sq_coeff_, prompt_tokens,
+              parsed_stop_mode, pending, simulation_timestamp);
+          auto run_end = std::chrono::steady_clock::now();
+          sim_latency_ms =
+              std::chrono::duration<double, std::milli>(run_end - run_start)
+                  .count();
+        }
+      }
     } catch (const std::exception& e) {
       throw std::runtime_error(std::string("Scheduler simulation failed: ") +
                                e.what());
@@ -2049,16 +2404,15 @@ class SchedulerSimulationWorkerStub {
       throw std::runtime_error(
           "Scheduler simulation failed with an unknown error");
     }
+    if (!snapshot) {
+      return py::none();
+    }
 
-    auto run_end = std::chrono::steady_clock::now();
-    double sim_latency_ms =
-        std::chrono::duration<double, std::milli>(run_end - run_start).count();
-
-    py::dict metadata_dict = MetadataToPyDict(metadata);
-    return py::make_tuple(
-        snapshot->version, snapshot->created_at, simulation_timestamp,
-        static_cast<int64_t>(snapshot->requests.size()),
-        snapshot->build_latency_ms, sim_latency_ms, metadata_dict);
+    py::dict metadata_dict = MetadataToPyDict(result.metadata);
+    return py::make_tuple(snapshot->version, snapshot->created_at,
+                          simulation_timestamp, result.effective_num_requests,
+                          snapshot->build_latency_ms, sim_latency_ms,
+                          metadata_dict, result.observed_pending_request_ids);
   }
 
   void clear_latest_snapshot() {
@@ -2087,6 +2441,29 @@ class SchedulerSimulationWorkerStub {
   }
 
  private:
+  std::shared_ptr<const SchedulerStateSnapshotNative> WaitForParsedSnapshot(
+      int64_t minimum_snapshot_version, int64_t timeout_ms) {
+    if (minimum_snapshot_version < 0 || timeout_ms < 0) {
+      throw std::runtime_error(
+          "Snapshot version and timeout must be nonnegative");
+    }
+    std::unique_lock<std::mutex> lock(mutex_);
+    auto ready = [&] {
+      return parsed_snapshot_ != nullptr &&
+             parsed_snapshot_->version >= minimum_snapshot_version;
+    };
+    if (!ready()) {
+      if (minimum_snapshot_version == 0 && timeout_ms == 0) {
+        return nullptr;
+      }
+      if (!cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), ready)) {
+        throw std::runtime_error(
+            "Timed out waiting for the parsed scheduler snapshot to catch up");
+      }
+    }
+    return parsed_snapshot_;
+  }
+
   struct PendingInfo {
     int64_t version = 0;
     double snapshot_timestamp = 0.0;
@@ -2344,27 +2721,27 @@ class SchedulerSimulationWorkerStub {
 
       auto run_start = std::chrono::steady_clock::now();
       double simulation_timestamp =
-          std::chrono::duration<double>(
-              run_start.time_since_epoch())
-              .count();
+          std::chrono::duration<double>(run_start.time_since_epoch()).count();
 
       SimulationMetadataNative metadata;
       bool simulation_ok = true;
       try {
-        metadata = RunSimulationNative(*snapshot, intercept_,
-                                       prefill_coeff_, prefill_sq_coeff_,
-                                       decode_coeff_, sum_coeff_,
-                                       sum_sq_coeff_);
+        metadata = RunSimulationNative(*snapshot, intercept_, prefill_coeff_,
+                                       prefill_sq_coeff_, decode_coeff_,
+                                       sum_coeff_, sum_sq_coeff_)
+                       .metadata;
       } catch (const std::exception& e) {
         simulation_ok = false;
-        std::fprintf(stderr,
-                     "[scheduler_sim] Simulation failed for snapshot v%lld: %s\n",
-                     static_cast<long long>(info.version), e.what());
+        std::fprintf(
+            stderr,
+            "[scheduler_sim] Simulation failed for snapshot v%lld: %s\n",
+            static_cast<long long>(info.version), e.what());
         std::fflush(stderr);
       } catch (...) {
         simulation_ok = false;
         std::fprintf(stderr,
-                     "[scheduler_sim] Simulation failed for snapshot v%lld with an unknown error\n",
+                     "[scheduler_sim] Simulation failed for snapshot v%lld "
+                     "with an unknown error\n",
                      static_cast<long long>(info.version));
         std::fflush(stderr);
       }
@@ -2451,22 +2828,31 @@ PYBIND11_MODULE(_scheduler_sim, m) {
       .def("latest_parsed_snapshot_summary",
            &vllm::scheduler_sim::SchedulerSimulationWorkerStub::
                latest_parsed_snapshot_summary)
+      .def("snapshot_summary_on_latest_snapshot",
+           &vllm::scheduler_sim::SchedulerSimulationWorkerStub::
+               snapshot_summary_on_latest_snapshot,
+           py::arg("pending_dispatches") = py::tuple(),
+           py::arg("minimum_snapshot_version") = 0, py::arg("timeout_ms") = 0)
       .def("run_simulation_for_test",
            &vllm::scheduler_sim::SchedulerSimulationWorkerStub::
                run_simulation_for_test,
-           py::arg("snapshot_bytes"),
-           py::arg("prompt_tokens") = py::none(),
-           py::arg("stop_mode") = py::none())
+           py::arg("snapshot_bytes"), py::arg("prompt_tokens") = py::none(),
+           py::arg("stop_mode") = py::none(),
+           py::arg("pending_dispatches") = py::tuple(),
+           py::arg("simulation_now") = py::none())
       .def("run_simulation_on_latest_snapshot",
            &vllm::scheduler_sim::SchedulerSimulationWorkerStub::
                run_simulation_on_latest_snapshot,
-           py::arg("prompt_tokens"),
-           py::arg("stop_mode") = py::none())
+           py::arg("prompt_tokens"), py::arg("stop_mode") = py::none(),
+           py::arg("pending_dispatches") = py::tuple(),
+           py::arg("minimum_snapshot_version") = 0, py::arg("timeout_ms") = 0)
       .def("latest_result_summary",
            &vllm::scheduler_sim::SchedulerSimulationWorkerStub::
                latest_result_summary)
       .def("clear_latest_snapshot",
-           &vllm::scheduler_sim::SchedulerSimulationWorkerStub::clear_latest_snapshot)
+           &vllm::scheduler_sim::SchedulerSimulationWorkerStub::
+               clear_latest_snapshot)
       .def("clear_latest_result",
-           &vllm::scheduler_sim::SchedulerSimulationWorkerStub::clear_latest_result);
+           &vllm::scheduler_sim::SchedulerSimulationWorkerStub::
+               clear_latest_result);
 }

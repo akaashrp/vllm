@@ -462,6 +462,12 @@ class EngineArgs:
     simulation_decode_coeff: float = SchedulerConfig.simulation_decode_coeff
     simulation_sum_coeff: float = SchedulerConfig.simulation_sum_coeff
     simulation_sum_sq_coeff: float = SchedulerConfig.simulation_sum_sq_coeff
+    simulation_batch_time_feature_set: str = (
+        SchedulerConfig.simulation_batch_time_feature_set
+    )
+    simulation_prefill_x_context_coeff: float = (
+        SchedulerConfig.simulation_prefill_x_context_coeff
+    )
     output_length_model_path: Optional[str] = SchedulerConfig.output_length_model_path
     output_length_tail_quantile: float = SchedulerConfig.output_length_tail_quantile
     enable_snapshot_shm_publishing: bool = (
@@ -1072,6 +1078,14 @@ class EngineArgs:
             **scheduler_kwargs["simulation_sum_sq_coeff"],
         )
         scheduler_group.add_argument(
+            "--simulation-batch-time-feature-set",
+            **scheduler_kwargs["simulation_batch_time_feature_set"],
+        )
+        scheduler_group.add_argument(
+            "--simulation-prefill-x-context-coeff",
+            **scheduler_kwargs["simulation_prefill_x_context_coeff"],
+        )
+        scheduler_group.add_argument(
             "--output-length-model-path",
             **scheduler_kwargs["output_length_model_path"],
         )
@@ -1585,6 +1599,12 @@ class EngineArgs:
             simulation_decode_coeff=self.simulation_decode_coeff,
             simulation_sum_coeff=self.simulation_sum_coeff,
             simulation_sum_sq_coeff=self.simulation_sum_sq_coeff,
+            simulation_batch_time_feature_set=(
+                self.simulation_batch_time_feature_set
+            ),
+            simulation_prefill_x_context_coeff=(
+                self.simulation_prefill_x_context_coeff
+            ),
             output_length_model_path=self.output_length_model_path,
             output_length_tail_quantile=self.output_length_tail_quantile,
             enable_snapshot_shm_publishing=self.enable_snapshot_shm_publishing,

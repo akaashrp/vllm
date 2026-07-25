@@ -5,6 +5,7 @@
 from __future__ import annotations
 import cProfile
 import io
+import math
 import os
 import pstats
 import threading
@@ -56,6 +57,7 @@ Speculative decoding would require estimating draft model time per speculative d
 logger = init_logger(__name__)
 
 PROBE_REQUEST_ID = "__PROBE__"
+PendingDispatch = tuple[str, int, float, int]
 
 try:
     from vllm.v1.engine import _scheduler_sim as _scheduler_sim_native
@@ -156,6 +158,7 @@ class SimulationResult:
     metadata: dict
     snapshot_build_latency_ms: float = 0.0
     simulation_latency_ms: float = 0.0
+    observed_pending_request_ids: tuple[str, ...] = ()
 
 
 def _snapshot_backlog_summary(snapshot: SchedulerStateSnapshot) -> dict[str, int]:
@@ -184,73 +187,6 @@ def _snapshot_backlog_summary(snapshot: SchedulerStateSnapshot) -> dict[str, int
     }
 
 
-def _build_probe_snapshot(
-    snapshot: SchedulerStateSnapshot,
-    *,
-    prompt_tokens: int,
-) -> SchedulerStateSnapshot:
-    probe = RequestStateSnapshot(
-        request_id=PROBE_REQUEST_ID,
-        status="WAITING",
-        priority=0,
-        arrival_time=float(
-            max(
-                [request.arrival_time for request in snapshot.requests.values()],
-                default=0.0,
-            )
-            + 1.0
-        ),
-        num_prompt_tokens=max(int(prompt_tokens), 0),
-        num_computed_tokens=0,
-        num_output_target_tokens=1,
-        num_prompt_processed_tokens=0,
-        num_output_processed_tokens=0,
-        max_tokens=1,
-        num_preemptions=0,
-        num_cached_tokens=0,
-        is_long_prompt=False,
-        kv_block_counts=tuple(
-            0 for _ in snapshot.kv_cache_config.kv_cache_groups
-        ),
-    )
-    requests = dict(snapshot.requests)
-    requests[PROBE_REQUEST_ID] = probe
-    return SchedulerStateSnapshot(
-        version=snapshot.version,
-        created_at=snapshot.created_at,
-        num_running=snapshot.num_running,
-        num_waiting=snapshot.num_waiting + 1,
-        running_request_ids=list(snapshot.running_request_ids),
-        waiting_request_ids=list(snapshot.waiting_request_ids) + [PROBE_REQUEST_ID],
-        requests=requests,
-        config=snapshot.config,
-        kv_cache_config=snapshot.kv_cache_config,
-        parallel_config=snapshot.parallel_config,
-        resident_set_size=snapshot.resident_set_size,
-        waiting_set_size=snapshot.waiting_set_size,
-        prefill_backlog_running_tokens=snapshot.prefill_backlog_running_tokens,
-        prefill_backlog_running_sq_sum_tokens=(
-            snapshot.prefill_backlog_running_sq_sum_tokens
-        ),
-        prefill_backlog_waiting_tokens=snapshot.prefill_backlog_waiting_tokens,
-        prefill_backlog_waiting_sq_sum_tokens=(
-            snapshot.prefill_backlog_waiting_sq_sum_tokens
-        ),
-        prefill_backlog_total_tokens=snapshot.prefill_backlog_total_tokens,
-        prefill_backlog_total_sq_sum_tokens=(
-            snapshot.prefill_backlog_total_sq_sum_tokens
-        ),
-        decode_backlog_total_tokens=snapshot.decode_backlog_total_tokens,
-        running_context_length_sum_snapshot=(
-            snapshot.running_context_length_sum_snapshot
-        ),
-        running_context_length_sq_sum_snapshot=(
-            snapshot.running_context_length_sq_sum_snapshot
-        ),
-        build_latency_ms=snapshot.build_latency_ms,
-    )
-
-
 @dataclass
 class SimRequestState:
     """Mutable view of an individual request within the simulator."""
@@ -272,7 +208,7 @@ class SimRequestState:
         self.decode_processed = self.snapshot.num_output_processed_tokens
         self.num_preemptions = self.snapshot.num_preemptions
         self.num_cached_tokens = self.snapshot.num_cached_tokens
-        
+
         # logger.info(
         #     "Initialized SimRequestState for request %s: status=%s, num_computed_tokens=%d, prefill_processed=%d, decode_processed=%d",
         #     self.request_id,
@@ -304,6 +240,10 @@ class SimRequestState:
         return self.snapshot.arrival_time
 
     @property
+    def num_prompt_tokens(self) -> int:
+        return self.snapshot.num_prompt_tokens
+
+    @property
     def num_tokens(self) -> int:
         return self.snapshot.num_prompt_tokens + self.decode_processed
 
@@ -313,9 +253,7 @@ class SimRequestState:
 
     @property
     def decode_remaining(self) -> int:
-        return max(
-            0, self.snapshot.num_output_target_tokens - self.decode_processed
-        )
+        return max(0, self.snapshot.num_output_target_tokens - self.decode_processed)
 
     def ensure_decode_backlog(self) -> None:
         # Async scheduling/spec decoding are ignored; nothing to stage.
@@ -394,6 +332,7 @@ class SimRequestState:
             return "FINISHED"
         return status
 
+
 @dataclass
 class SimulationContext:
     snapshot: SchedulerStateSnapshot
@@ -414,25 +353,65 @@ class SimulationContext:
         self,
         snapshot: SchedulerStateSnapshot,
         *,
-        probe_request_id: Optional[str] = None,
+        pending_dispatches: tuple[PendingDispatch, ...] = (),
+        probe_prompt_tokens: Optional[int] = None,
+        collect_diagnostics: bool = False,
     ) -> None:
         self.snapshot = snapshot
-        self.probe_request_id = probe_request_id
+        self.probe_request_id = None
         self.requests = {
-            request_id: SimRequestState(req) for request_id, req in snapshot.requests.items()
+            request_id: SimRequestState(req)
+            for request_id, req in snapshot.requests.items()
         }
         self.running = self._build_running()
         self.waiting = self._build_waiting()
         self.running_at_snapshot = len(snapshot.running_request_ids)
         self.queued_at_snapshot = len(snapshot.waiting_request_ids)
-        if probe_request_id is not None and probe_request_id in snapshot.waiting_request_ids:
-            self.queued_at_snapshot = max(self.queued_at_snapshot - 1, 0)
         self.kv_allocations = self._init_kv_allocations()
         self.kv_free_blocks = snapshot.kv_cache_config.kv_cache_free_blocks
         self.current_time_ms = 0.0
         self.total_prefill_tokens = 0
         self.total_decode_tokens = 0
         self.num_batches = 0
+        self.overlay_request_count = 0
+        self.overlay_request_ids: list[str] = []
+        self.observed_pending_request_ids: list[str] = []
+
+        next_arrival = max(
+            (request.arrival_time for request in snapshot.requests.values()),
+            default=0.0,
+        )
+        for descriptor in pending_dispatches:
+            request_id, prompt_tokens, predicted_output, completion_cap = descriptor
+            if request_id in snapshot.requests:
+                self.observed_pending_request_ids.append(request_id)
+                continue
+            next_arrival += 1.0
+            request = self._build_synthetic_request(
+                request_id=request_id,
+                prompt_tokens=prompt_tokens,
+                predicted_output_tokens=predicted_output,
+                completion_cap=completion_cap,
+                arrival_time=next_arrival,
+            )
+            self._add_waiting_request(request)
+            self.overlay_request_count += 1
+            if collect_diagnostics:
+                self.overlay_request_ids.append(request_id)
+            self.queued_at_snapshot += 1
+
+        if probe_prompt_tokens is not None:
+            next_arrival += 1.0
+            probe = self._build_synthetic_request(
+                request_id=PROBE_REQUEST_ID,
+                prompt_tokens=probe_prompt_tokens,
+                predicted_output_tokens=0.0,
+                completion_cap=1,
+                arrival_time=next_arrival,
+            )
+            probe.num_output_target_tokens = 1
+            self._add_waiting_request(probe)
+            self.probe_request_id = PROBE_REQUEST_ID
 
     def summary_metadata(self) -> dict:
         def _is_visible(req: SimRequestState) -> bool:
@@ -479,7 +458,9 @@ class SimulationContext:
         #     if sim_req.status in ("WAITING", "PREEMPTED"):
         #         queue.append(sim_req)
         # return queue
-        return deque([self.requests[req_id] for req_id in self.snapshot.waiting_request_ids])
+        return deque(
+            [self.requests[req_id] for req_id in self.snapshot.waiting_request_ids]
+        )
 
     def has_pending_requests(self) -> bool:
         if any(request.status != "FINISHED" for request in self.running):
@@ -491,6 +472,83 @@ class SimulationContext:
         for req in self.requests.values():
             allocs[req.request_id] = list(req.snapshot.kv_block_counts)
         return allocs
+
+    def _build_synthetic_request(
+        self,
+        *,
+        request_id: str,
+        prompt_tokens: int,
+        predicted_output_tokens: float,
+        completion_cap: int,
+        arrival_time: float,
+    ) -> RequestStateSnapshot:
+        prompt_tokens = max(int(prompt_tokens), 0)
+        model_cap = max(self.snapshot.config.max_model_len - prompt_tokens, 1)
+        max_tokens = min(max(int(completion_cap), 1), model_cap)
+        predicted_target = (
+            math.ceil(predicted_output_tokens) if predicted_output_tokens > 0 else 1
+        )
+        output_target = min(
+            max_tokens,
+            max(
+                1,
+                predicted_target + max(int(self.snapshot.decode_reserve_tokens), 1),
+            ),
+        )
+        threshold = self.snapshot.config.long_prefill_token_threshold
+        return RequestStateSnapshot(
+            request_id=request_id,
+            status="WAITING",
+            priority=0,
+            arrival_time=float(arrival_time),
+            num_prompt_tokens=prompt_tokens,
+            num_computed_tokens=0,
+            num_output_target_tokens=output_target,
+            num_prompt_processed_tokens=0,
+            num_output_processed_tokens=0,
+            max_tokens=max_tokens,
+            num_preemptions=0,
+            num_cached_tokens=0,
+            is_long_prompt=bool(threshold > 0 and prompt_tokens > threshold),
+            kv_block_counts=tuple(0 for _ in range(self.num_kv_groups)),
+        )
+
+    def _add_waiting_request(self, request: RequestStateSnapshot) -> None:
+        if request.request_id in self.requests:
+            raise RuntimeError(f"Duplicate simulated request ID: {request.request_id}")
+        simulated = SimRequestState(request)
+        self.requests[request.request_id] = simulated
+        self.kv_allocations[request.request_id] = [0] * self.num_kv_groups
+        self.waiting.append(simulated)
+
+    def materialize_projected_outputs(
+        self,
+        materialized: Optional[list[str]] = None,
+        finished: Optional[list[str]] = None,
+    ) -> None:
+        batch = self.snapshot.inflight_batch
+        if batch is None:
+            return
+        for index in batch.projected_output_request_indices:
+            if index < 0 or index >= len(self.snapshot.running_request_ids):
+                raise RuntimeError(
+                    "Inflight projected-output request index is out of range"
+                )
+            request_id = self.snapshot.running_request_ids[index]
+            request = self.requests.get(request_id)
+            if request is None or request.decode_remaining <= 0:
+                continue
+            request.decode_processed += 1
+            if materialized is not None:
+                materialized.append(request_id)
+            if request.is_finished():
+                request.mark_finished(self.current_time_ms)
+                self.free_request_blocks(request)
+                self.running = [
+                    candidate for candidate in self.running if candidate is not request
+                ]
+                if finished is not None:
+                    finished.append(request_id)
 
     @property
     def num_kv_groups(self) -> int:
@@ -527,15 +585,16 @@ class SimulationContext:
         self.kv_cache_manager.get_computed_blocks(request)
     )
     """
+
     def allocate_slots(
         self,
         req: SimRequestState,
-        num_new_tokens: int, # always equal to num_new_tokens for us
-        num_new_computed_tokens: int = 0, # look at condition in scheduler.py
-        new_computed_blocks = None, # look at condition in scheduler.py
-        num_lookahead_tokens = 0, # always 0 for us
-        delay_cache_blocks = False, # always False for us
-        num_encoder_tokens = 0, # always 0 for us
+        num_new_tokens: int,  # always equal to num_new_tokens for us
+        num_new_computed_tokens: int = 0,  # look at condition in scheduler.py
+        new_computed_blocks=None,  # look at condition in scheduler.py
+        num_lookahead_tokens=0,  # always 0 for us
+        delay_cache_blocks=False,  # always False for us
+        num_encoder_tokens=0,  # always 0 for us
     ) -> Optional[List[int]]:
         block_size = self.block_size
         if block_size <= 0:
@@ -547,7 +606,9 @@ class SimulationContext:
             (total_tokens_after + block_size - 1) // block_size
             for _ in range(self.num_kv_groups)
         ]
-        additional = [max(0, reqd - curr) for reqd, curr in zip(required_blocks, current_blocks)]
+        additional = [
+            max(0, reqd - curr) for reqd, curr in zip(required_blocks, current_blocks)
+        ]
         additional_total = sum(additional)
 
         if additional_total > self.kv_free_blocks:
@@ -558,7 +619,7 @@ class SimulationContext:
         new_blocks = [curr + add for curr, add in zip(current_blocks, additional)]
         self.kv_allocations[req.request_id] = new_blocks
         return new_blocks
-    
+
     def can_allocate_slots(
         self,
         req: SimRequestState,
@@ -574,13 +635,16 @@ class SimulationContext:
             (total_tokens_after + block_size - 1) // block_size
             for _ in range(self.num_kv_groups)
         ]
-        additional = [max(0, reqd - curr) for reqd, curr in zip(required_blocks, current_blocks)]
+        additional = [
+            max(0, reqd - curr) for reqd, curr in zip(required_blocks, current_blocks)
+        ]
         additional_total = sum(additional)
 
         if additional_total > self.kv_free_blocks:
             return False
 
         return True
+
 
 class PythonSchedulerSimulationWorker:
     """Runs deterministic simulations based on scheduler snapshots."""
@@ -688,12 +752,15 @@ class PythonSchedulerSimulationWorker:
 
     def _build_next_batch(
         self, 
-        state: SimulationContext
-    ) -> Tuple[List[SimRequestState], List[int], int, int]:
+        state: SimulationContext,
+        *,
+        use_prefill_cross_term: bool,
+    ) -> Tuple[List[SimRequestState], List[int], int, int, int]:
         batch_requests: List[SimRequestState] = []
         batch_tokens: List[int] = []
         sum_context_length: int = 0
         sum_sq_tokens: int = 0
+        prefill_x_processed_ctx_sum: int = 0
         config = state.snapshot.config
         
         max_model_len = config.max_model_len
@@ -786,6 +853,20 @@ class PythonSchedulerSimulationWorker:
             request_tokens = request.num_tokens
             sum_context_length += request_tokens
             sum_sq_tokens += request_tokens * request_tokens
+            if use_prefill_cross_term:
+                processed_ctx = min(
+                    request.num_prompt_tokens,
+                    request.num_computed_tokens,
+                )
+                prefill_tokens = max(
+                    0,
+                    min(
+                        request.num_prompt_tokens,
+                        request.num_computed_tokens + num_new_tokens,
+                    )
+                    - processed_ctx,
+                )
+                prefill_x_processed_ctx_sum += prefill_tokens * processed_ctx
             
         # BODEN: handle differently based on FCFS vs priority
         if config.policy == "priority":
@@ -885,6 +966,20 @@ class PythonSchedulerSimulationWorker:
                 request_tokens = request.num_tokens
                 sum_context_length += request_tokens
                 sum_sq_tokens += request_tokens * request_tokens
+                if use_prefill_cross_term:
+                    processed_ctx = min(
+                        request.num_prompt_tokens,
+                        request.num_computed_tokens,
+                    )
+                    prefill_tokens = max(
+                        0,
+                        min(
+                            request.num_prompt_tokens,
+                            request.num_computed_tokens + num_new_tokens,
+                        )
+                        - processed_ctx,
+                    )
+                    prefill_x_processed_ctx_sum += prefill_tokens * processed_ctx
                 
         if skipped_waiting_requests:
             if config.policy == "priority":
@@ -918,7 +1013,13 @@ class PythonSchedulerSimulationWorker:
         
         # BODEN: summary metadata is still empty
             
-        return batch_requests, batch_tokens, sum_context_length, sum_sq_tokens
+        return (
+            batch_requests,
+            batch_tokens,
+            sum_context_length,
+            sum_sq_tokens,
+            prefill_x_processed_ctx_sum,
+        )
         
     def _apply_batch_result(
         self,
@@ -1020,13 +1121,13 @@ class PythonSchedulerSimulationWorker:
         num_prefill_sq_sum: int,
         num_decode_tokens: int,
         sum_context_length: int,
-        sum_sq_tokens: int,
+        context_feature_value: int,
         intercept: float,
         prefill_coeff: float,
         prefill_sq_coeff: float,
         decode_coeff: float,
         sum_coeff: float,
-        sum_sq_coeff: float,
+        context_feature_coeff: float,
     ) -> float:
         """Simple deterministic estimate for per-batch latency in milliseconds."""
         assert num_prefill_tokens > 0 or num_decode_tokens > 0
@@ -1036,7 +1137,7 @@ class PythonSchedulerSimulationWorker:
             + (prefill_sq_coeff * num_prefill_sq_sum)
             + (decode_coeff * num_decode_tokens)
             + (sum_coeff * sum_context_length)
-            + (sum_sq_coeff * sum_sq_tokens)
+            + (context_feature_coeff * context_feature_value)
         ) * 1000.0
 
     def _run_simulation(
@@ -1045,8 +1146,13 @@ class PythonSchedulerSimulationWorker:
         *,
         prompt_tokens: Optional[int] = None,
         stop_mode: Optional[SimulationStopMode | str] = None,
+        pending_dispatches: tuple[PendingDispatch, ...] = (),
+        simulation_now: Optional[float] = None,
+        include_diagnostics: bool = False,
     ) -> SimulationResult:
-        simulation_timestamp = time.monotonic()
+        simulation_timestamp = (
+            time.monotonic() if simulation_now is None else float(simulation_now)
+        )
         if prompt_tokens is None:
             resolved_stop_mode = SimulationStopMode.from_value(
                 stop_mode,
@@ -1056,28 +1162,76 @@ class PythonSchedulerSimulationWorker:
                 raise ValueError(
                     "prompt_tokens must be provided for critical-path stop modes"
                 )
-            simulation_snapshot = snapshot
-            probe_request_id = None
         else:
             resolved_stop_mode = SimulationStopMode.from_value(
                 stop_mode,
                 default=SimulationStopMode.PREFILL_DONE,
             )
-            simulation_snapshot = _build_probe_snapshot(
-                snapshot,
-                prompt_tokens=int(prompt_tokens),
-            )
-            probe_request_id = PROBE_REQUEST_ID
 
         state = SimulationContext(
-            simulation_snapshot,
-            probe_request_id=probe_request_id,
+            snapshot,
+            pending_dispatches=pending_dispatches,
+            probe_prompt_tokens=prompt_tokens,
+            collect_diagnostics=include_diagnostics,
         )
+        feature_set = snapshot.config.batch_time_feature_set
+        if feature_set not in ("legacy", "cross_term"):
+            raise ValueError(f"Unsupported batch-time feature set: {feature_set}")
+        use_prefill_cross_term = feature_set == "cross_term"
+        probe_request_id = state.probe_request_id
         probe_request = (
             state.requests.get(probe_request_id)
             if probe_request_id is not None
             else None
         )
+        inflight_full_batch_ms = 0.0
+        inflight_residual_batch_ms = 0.0
+        materialized_output_ids: Optional[list[str]] = (
+            [] if include_diagnostics else None
+        )
+        projected_finished_ids: Optional[list[str]] = (
+            [] if include_diagnostics else None
+        )
+        if snapshot.inflight_batch is not None:
+            batch = snapshot.inflight_batch
+            inflight_full_batch_ms = max(
+                0.0,
+                self._estimate_batch_time(
+                    batch.batch_prefill_tokens,
+                    batch.batch_prefill_tokens_sq,
+                    batch.batch_decode_tokens,
+                    batch.batch_total_context_len,
+                    (
+                        batch.batch_prefill_x_processed_ctx_sum
+                        if use_prefill_cross_term
+                        else batch.batch_sq_sum_context_len
+                    ),
+                    self._intercept,
+                    self._prefill_coeff,
+                    self._prefill_sq_coeff,
+                    self._decode_coeff,
+                    self._sum_coeff,
+                    self._sum_sq_coeff,
+                ),
+            )
+            elapsed_ms = max(
+                0.0,
+                (
+                    simulation_timestamp
+                    - snapshot.created_at
+                    - snapshot.build_latency_ms / 1000.0
+                )
+                * 1000.0,
+            )
+            inflight_residual_batch_ms = max(
+                0.0,
+                inflight_full_batch_ms - elapsed_ms,
+            )
+            state.current_time_ms = inflight_residual_batch_ms
+            state.materialize_projected_outputs(
+                materialized_output_ids,
+                projected_finished_ids,
+            )
 
         idle_ticks = 0
         max_idle_ticks = 4
@@ -1087,7 +1241,11 @@ class PythonSchedulerSimulationWorker:
                 batch_tokens,
                 sum_context_length,
                 sum_sq_tokens,
-            ) = self._build_next_batch(state)
+                prefill_x_processed_ctx_sum,
+            ) = self._build_next_batch(
+                state,
+                use_prefill_cross_term=use_prefill_cross_term,
+            )
             if not batch_requests:
                 if (
                     resolved_stop_mode is SimulationStopMode.DRAIN
@@ -1096,7 +1254,9 @@ class PythonSchedulerSimulationWorker:
                     break
                 idle_ticks += 1
                 if idle_ticks >= max_idle_ticks:
-                    raise RuntimeError("Simulation stalled: no requests can be scheduled")
+                    raise RuntimeError(
+                        "Simulation stalled: no requests can be scheduled"
+                    )
                 continue
             idle_ticks = 0
 
@@ -1123,7 +1283,11 @@ class PythonSchedulerSimulationWorker:
                 batch_prefill_sq_sum,
                 batch_decode,
                 sum_context_length,
-                sum_sq_tokens,
+                (
+                    prefill_x_processed_ctx_sum
+                    if use_prefill_cross_term
+                    else sum_sq_tokens
+                ),
                 self._intercept,
                 self._prefill_coeff,
                 self._prefill_sq_coeff,
@@ -1166,18 +1330,41 @@ class PythonSchedulerSimulationWorker:
                 )
         else:
             metadata["estimated_wait_ms"] = state.current_time_ms
+        if include_diagnostics:
+            metadata.update(
+                {
+                    "inflight_full_batch_ms": inflight_full_batch_ms,
+                    "inflight_residual_batch_ms": inflight_residual_batch_ms,
+                    "overlay_count": state.overlay_request_count,
+                    "overlay_request_ids": list(state.overlay_request_ids),
+                    "materialized_projected_output_request_ids": (
+                        materialized_output_ids or []
+                    ),
+                    "projected_finished_request_ids": (
+                        projected_finished_ids or []
+                    ),
+                    "effective_num_requests": (
+                        len(snapshot.requests) + state.overlay_request_count
+                    ),
+                    "observed_pending_request_ids": list(
+                        state.observed_pending_request_ids
+                    ),
+                }
+            )
         return SimulationResult(
             snapshot_version=snapshot.version,
             snapshot_timestamp=snapshot.created_at,
             simulation_timestamp=simulation_timestamp,
-            num_requests=len(snapshot.requests),
+            num_requests=len(snapshot.requests) + state.overlay_request_count,
             metadata=metadata,
+            observed_pending_request_ids=tuple(state.observed_pending_request_ids),
         )
 
     def run_simulation_on_latest_snapshot(
         self,
         prompt_tokens: int,
         stop_mode: Optional[SimulationStopMode | str] = None,
+        pending_dispatches: tuple[PendingDispatch, ...] = (),
     ) -> Optional[SimulationResult]:
         with self._lock:
             snapshot = self._latest_snapshot
@@ -1187,6 +1374,7 @@ class PythonSchedulerSimulationWorker:
             snapshot,
             prompt_tokens=int(prompt_tokens),
             stop_mode=stop_mode,
+            pending_dispatches=pending_dispatches,
         )
 
     def run_simulation(
@@ -1195,11 +1383,16 @@ class PythonSchedulerSimulationWorker:
         *,
         prompt_tokens: Optional[int] = None,
         stop_mode: Optional[SimulationStopMode | str] = None,
+        pending_dispatches: tuple[PendingDispatch, ...] = (),
+        simulation_now: Optional[float] = None,
     ) -> dict:
         return self._run_simulation(
             snapshot,
             prompt_tokens=prompt_tokens,
             stop_mode=stop_mode,
+            pending_dispatches=pending_dispatches,
+            simulation_now=simulation_now,
+            include_diagnostics=True,
         ).metadata
 
 
@@ -1217,9 +1410,7 @@ class NativeSchedulerSimulationWorker:
         sum_sq_coeff: float = 0.0,
     ) -> None:
         if _scheduler_sim_native is None:
-            raise RuntimeError(
-                "Native scheduler simulator extension is not available."
-            )
+            raise RuntimeError("Native scheduler simulator extension is not available.")
         try:
             self._worker = _scheduler_sim_native.SchedulerSimulationWorker(
                 interval_s=interval_s,
@@ -1285,21 +1476,36 @@ class NativeSchedulerSimulationWorker:
     def _result_from_summary(summary: Any) -> Optional[SimulationResult]:
         if summary is None:
             return None
-        (
-            snapshot_version,
-            snapshot_timestamp,
-            simulation_timestamp,
-            num_requests,
-            snapshot_build_latency_ms,
-            simulation_latency_ms,
-            metadata,
-        ) = summary
+        observed_pending_request_ids: tuple[str, ...] = ()
+        if len(summary) == 8:
+            (
+                snapshot_version,
+                snapshot_timestamp,
+                simulation_timestamp,
+                num_requests,
+                snapshot_build_latency_ms,
+                simulation_latency_ms,
+                metadata,
+                observed_ids,
+            ) = summary
+            observed_pending_request_ids = tuple(observed_ids)
+        else:
+            (
+                snapshot_version,
+                snapshot_timestamp,
+                simulation_timestamp,
+                num_requests,
+                snapshot_build_latency_ms,
+                simulation_latency_ms,
+                metadata,
+            ) = summary
         result = SimulationResult(
             snapshot_version=snapshot_version,
             snapshot_timestamp=snapshot_timestamp,
             simulation_timestamp=simulation_timestamp,
             num_requests=num_requests,
             metadata=metadata,
+            observed_pending_request_ids=observed_pending_request_ids,
         )
         result.snapshot_build_latency_ms = snapshot_build_latency_ms
         result.simulation_latency_ms = simulation_latency_ms
@@ -1309,6 +1515,9 @@ class NativeSchedulerSimulationWorker:
         self,
         prompt_tokens: int,
         stop_mode: Optional[SimulationStopMode | str] = None,
+        pending_dispatches: tuple[PendingDispatch, ...] = (),
+        minimum_snapshot_version: int = 0,
+        timeout_ms: int = 0,
     ) -> Optional[SimulationResult]:
         run_critical_path = getattr(
             self._worker, "run_simulation_on_latest_snapshot", None
@@ -1319,8 +1528,44 @@ class NativeSchedulerSimulationWorker:
             stop_mode,
             default=SimulationStopMode.PREFILL_DONE,
         )
-        summary = run_critical_path(int(prompt_tokens), mode.value)
+        summary = run_critical_path(
+            int(prompt_tokens),
+            mode.value,
+            pending_dispatches,
+            int(minimum_snapshot_version),
+            int(timeout_ms),
+        )
         return self._result_from_summary(summary)
+
+    def snapshot_summary_on_latest_snapshot(
+        self,
+        *,
+        pending_dispatches: tuple[PendingDispatch, ...] = (),
+        minimum_snapshot_version: int = 0,
+        timeout_ms: int = 0,
+    ) -> Optional[tuple[int, float, int, float, tuple[str, ...]]]:
+        summary_fn = getattr(
+            self._worker,
+            "snapshot_summary_on_latest_snapshot",
+            None,
+        )
+        if summary_fn is None:
+            return None
+        summary = summary_fn(
+            pending_dispatches,
+            int(minimum_snapshot_version),
+            int(timeout_ms),
+        )
+        if summary is None:
+            return None
+        version, timestamp, count, build_latency_ms, observed_ids = summary
+        return (
+            int(version),
+            float(timestamp),
+            int(count),
+            float(build_latency_ms),
+            tuple(observed_ids),
+        )
 
     def latest_snapshot_summary(self) -> Optional[dict[str, int]]:
         if self._latest_snapshot_summary is None:
@@ -1357,6 +1602,8 @@ class NativeSchedulerSimulationWorker:
         *,
         prompt_tokens: Optional[int] = None,
         stop_mode: Optional[SimulationStopMode | str] = None,
+        pending_dispatches: tuple[PendingDispatch, ...] = (),
+        simulation_now: Optional[float] = None,
     ) -> dict:
         serialized = encode_scheduler_state_snapshot(snapshot)
         mode = (
@@ -1375,6 +1622,8 @@ class NativeSchedulerSimulationWorker:
             serialized,
             prompt_tokens,
             mode,
+            pending_dispatches,
+            simulation_now,
         )
 
 

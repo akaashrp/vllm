@@ -3,8 +3,11 @@
 
 import os
 import statistics
+import threading
 import time
+from dataclasses import replace
 
+import msgspec
 import pytest
 
 from vllm.v1.core.sched.snapshot_serialization import (
@@ -13,6 +16,7 @@ from vllm.v1.core.sched.snapshot_serialization import (
     serialize_scheduler_state_snapshot,
 )
 from vllm.v1.core.sched.state_snapshot import (
+    InflightBatchSnapshot,
     RequestStateSnapshot,
     SchedulerConfigSnapshot,
     SchedulerKVCacheSnapshot,
@@ -78,6 +82,10 @@ def _make_snapshot(
     kv_cache_usage: float = 0.5,
     kv_cache_total_blocks: int = 2048,
     kv_cache_free_blocks: int = 512,
+    decode_reserve_tokens: int = 32,
+    inflight_batch: InflightBatchSnapshot | None = None,
+    build_latency_ms: float = 0.0,
+    batch_time_feature_set: str = "legacy",
 ) -> SchedulerStateSnapshot:
     running_request_ids = [request.request_id for request in running_requests]
     waiting_request_ids = [request.request_id for request in waiting_requests]
@@ -115,6 +123,7 @@ def _make_snapshot(
             long_prefill_token_threshold=256,
             chunked_prefill_enabled=True,
             policy="fcfs",
+            batch_time_feature_set=batch_time_feature_set,
         ),
         kv_cache_config=SchedulerKVCacheSnapshot(
             num_gpu_blocks=num_gpu_blocks,
@@ -140,6 +149,9 @@ def _make_snapshot(
             prefill_backlog_running_tokens + prefill_backlog_waiting_tokens
         ),
         running_context_length_sum_snapshot=running_context_length_sum_snapshot,
+        decode_reserve_tokens=decode_reserve_tokens,
+        inflight_batch=inflight_batch,
+        build_latency_ms=build_latency_ms,
     )
 
 
@@ -368,6 +380,21 @@ def test_native_worker_receives_python_snapshot():
     assert parsed == expected
 
 
+def test_native_parser_accepts_snapshot_without_inflight_fields():
+    payload = serialize_scheduler_state_snapshot(_build_snapshot())
+    payload.pop("decode_reserve_tokens")
+    payload.pop("inflight_batch")
+    payload["config"].pop("batch_time_feature_set")
+    worker = _make_worker()
+
+    worker.update_snapshot(msgspec.msgpack.encode(payload))
+    parsed = worker.parsed_snapshot()
+
+    assert parsed["decode_reserve_tokens"] == 0
+    assert parsed["inflight_batch"] is None
+    assert parsed["config"]["batch_time_feature_set"] == "legacy"
+
+
 def test_native_wrapper_round_trip_snapshot():
     snapshot = _build_snapshot()
     expected = serialize_scheduler_state_snapshot(snapshot)
@@ -424,9 +451,8 @@ def test_native_prompt_override_first_schedule_vs_prefill_done():
     first_schedule_metadata = first_schedule[6]
     prefill_done_metadata = prefill_done[6]
 
-    assert (
-        float(prefill_done_metadata["estimated_wait_ms"])
-        > float(first_schedule_metadata["estimated_wait_ms"])
+    assert float(prefill_done_metadata["estimated_wait_ms"]) > float(
+        first_schedule_metadata["estimated_wait_ms"]
     )
     assert int(first_schedule_metadata["queued_at_snapshot"]) == 0
     assert int(prefill_done_metadata["queued_at_snapshot"]) == 0
@@ -457,6 +483,301 @@ def test_native_prompt_override_does_not_mutate_cached_snapshot_state():
     after_override = worker.run_simulation_for_test(encoded)
 
     assert after_override == baseline
+
+
+def test_native_pending_requests_precede_probe_and_preserve_order():
+    snapshot = _make_snapshot(
+        version=10,
+        created_at=10.0,
+        running_requests=[],
+        waiting_requests=[],
+        max_num_seqs=1,
+    )
+    pending = (
+        ("pending-1", 8, 2.0, 4),
+        ("pending-2", 8, 2.0, 4),
+    )
+    metadata = _make_worker().run_simulation_for_test(
+        encode_scheduler_state_snapshot(snapshot),
+        4,
+        "prefill_done",
+        pending,
+    )
+    python_metadata = _make_python_worker().run_simulation(
+        snapshot,
+        prompt_tokens=4,
+        stop_mode="prefill_done",
+        pending_dispatches=pending,
+    )
+
+    assert metadata == python_metadata
+    assert metadata["overlay_request_ids"] == ["pending-1", "pending-2"]
+    assert metadata["overlay_count"] == 2
+    assert metadata["queued_at_snapshot"] == 2
+    assert metadata["estimated_wait_ms"] > 0.0
+
+
+def test_native_pending_request_already_in_snapshot_is_not_duplicated():
+    visible = _make_request(
+        "visible",
+        status="WAITING",
+        arrival_time=1.0,
+        num_prompt_tokens=8,
+        num_computed_tokens=0,
+        num_output_target_tokens=4,
+        num_prompt_processed_tokens=0,
+        num_output_processed_tokens=0,
+        max_tokens=4,
+    )
+    snapshot = _make_snapshot(
+        version=11,
+        created_at=11.0,
+        running_requests=[],
+        waiting_requests=[visible],
+        max_num_seqs=1,
+    )
+    metadata = _make_worker().run_simulation_for_test(
+        encode_scheduler_state_snapshot(snapshot),
+        4,
+        "prefill_done",
+        (
+            ("visible", 8, 2.0, 4),
+            ("pending", 8, 2.0, 4),
+        ),
+    )
+
+    assert metadata["observed_pending_request_ids"] == ["visible"]
+    assert metadata["overlay_request_ids"] == ["pending"]
+    assert metadata["effective_num_requests"] == 2
+
+
+def test_native_inflight_residual_decays_and_clamps_at_zero():
+    inflight = InflightBatchSnapshot(
+        batch_prefill_tokens=0,
+        batch_prefill_tokens_sq=0,
+        batch_decode_tokens=1,
+        batch_total_context_len=10,
+        batch_sq_sum_context_len=100,
+        projected_output_request_indices=(),
+    )
+    snapshot = _make_snapshot(
+        version=12,
+        created_at=100.0,
+        running_requests=[],
+        waiting_requests=[],
+        inflight_batch=inflight,
+        build_latency_ms=2.0,
+    )
+    encoded = encode_scheduler_state_snapshot(snapshot)
+    worker = _make_worker()
+
+    fresh = worker.run_simulation_for_test(
+        encoded,
+        None,
+        None,
+        (),
+        100.002,
+    )
+    aged = worker.run_simulation_for_test(
+        encoded,
+        None,
+        None,
+        (),
+        100.502,
+    )
+    expired = worker.run_simulation_for_test(
+        encoded,
+        None,
+        None,
+        (),
+        102.0,
+    )
+
+    assert fresh["inflight_full_batch_ms"] == pytest.approx(1200.0)
+    assert fresh["inflight_residual_batch_ms"] == pytest.approx(1200.0)
+    assert aged["inflight_residual_batch_ms"] == pytest.approx(700.0)
+    assert expired["inflight_residual_batch_ms"] == 0.0
+
+
+def test_native_cross_term_prices_processed_prefill_context():
+    running = _make_request(
+        "partial-prefill",
+        status="RUNNING",
+        arrival_time=1.0,
+        num_prompt_tokens=10,
+        num_computed_tokens=5,
+        num_output_target_tokens=1,
+        num_prompt_processed_tokens=5,
+        num_output_processed_tokens=0,
+        max_tokens=1,
+        kv_block_count=1,
+    )
+    snapshot = _make_snapshot(
+        version=13,
+        created_at=100.0,
+        running_requests=[running],
+        waiting_requests=[],
+        max_num_batched_tokens=5,
+        batch_time_feature_set="cross_term",
+    )
+    native_worker = _scheduler_sim_native.SchedulerSimulationWorker(
+        interval_s=0.01,
+        intercept=0.0,
+        prefill_coeff=0.0,
+        prefill_sq_coeff=0.0,
+        decode_coeff=0.0,
+        sum_coeff=0.0,
+        sum_sq_coeff=0.01,
+    )
+    python_worker = PythonSchedulerSimulationWorker(
+        interval_s=0.01,
+        intercept=0.0,
+        prefill_coeff=0.0,
+        prefill_sq_coeff=0.0,
+        decode_coeff=0.0,
+        sum_coeff=0.0,
+        sum_sq_coeff=0.01,
+    )
+
+    native_metadata = native_worker.run_simulation_for_test(
+        encode_scheduler_state_snapshot(snapshot)
+    )
+    python_metadata = python_worker.run_simulation(snapshot)
+
+    assert native_metadata == python_metadata
+    # Five prefill tokens at processed context five: 5 * 5 * 0.01 s.
+    assert native_metadata["estimated_wait_ms"] == pytest.approx(250.0)
+
+
+def test_native_cross_term_prices_inflight_batch_once():
+    inflight = InflightBatchSnapshot(
+        batch_prefill_tokens=5,
+        batch_prefill_tokens_sq=25,
+        batch_decode_tokens=0,
+        batch_total_context_len=10,
+        batch_sq_sum_context_len=100,
+        projected_output_request_indices=(),
+        batch_prefill_x_processed_ctx_sum=30,
+    )
+    snapshot = _make_snapshot(
+        version=14,
+        created_at=100.0,
+        running_requests=[],
+        waiting_requests=[],
+        inflight_batch=inflight,
+        build_latency_ms=0.0,
+        batch_time_feature_set="cross_term",
+    )
+    worker = _scheduler_sim_native.SchedulerSimulationWorker(
+        interval_s=0.01,
+        intercept=0.0,
+        prefill_coeff=0.0,
+        prefill_sq_coeff=0.0,
+        decode_coeff=0.0,
+        sum_coeff=0.0,
+        sum_sq_coeff=0.01,
+    )
+
+    metadata = worker.run_simulation_for_test(
+        encode_scheduler_state_snapshot(snapshot),
+        None,
+        None,
+        (),
+        100.0,
+    )
+
+    assert metadata["inflight_full_batch_ms"] == pytest.approx(300.0)
+    assert metadata["estimated_wait_ms"] == pytest.approx(300.0)
+
+
+def test_native_inflight_projected_output_is_materialized_once():
+    running = _make_request(
+        "running",
+        status="RUNNING",
+        arrival_time=1.0,
+        num_prompt_tokens=10,
+        num_computed_tokens=10,
+        num_output_target_tokens=2,
+        num_prompt_processed_tokens=10,
+        num_output_processed_tokens=0,
+        max_tokens=8,
+        kv_block_count=1,
+    )
+    inflight = InflightBatchSnapshot(
+        batch_prefill_tokens=0,
+        batch_prefill_tokens_sq=0,
+        batch_decode_tokens=1,
+        batch_total_context_len=10,
+        batch_sq_sum_context_len=100,
+        projected_output_request_indices=(0,),
+    )
+    snapshot = _make_snapshot(
+        version=13,
+        created_at=100.0,
+        running_requests=[running],
+        waiting_requests=[],
+        inflight_batch=inflight,
+        build_latency_ms=2.0,
+    )
+    metadata = _make_worker().run_simulation_for_test(
+        encode_scheduler_state_snapshot(snapshot),
+        None,
+        None,
+        (),
+        100.002,
+    )
+    python_metadata = _make_python_worker().run_simulation(
+        snapshot,
+        simulation_now=100.002,
+    )
+
+    assert metadata == python_metadata
+    assert metadata["materialized_projected_output_request_ids"] == ["running"]
+    assert metadata["projected_finished_request_ids"] == []
+    assert metadata["total_decode_tokens"] == 1
+
+
+def test_inflight_descriptor_payload_increment_is_bounded():
+    snapshot = _build_snapshot()
+    baseline_size = len(encode_scheduler_state_snapshot(snapshot))
+    snapshot = replace(
+        snapshot,
+        inflight_batch=InflightBatchSnapshot(
+            batch_prefill_tokens=0,
+            batch_prefill_tokens_sq=0,
+            batch_decode_tokens=512,
+            batch_total_context_len=4096,
+            batch_sq_sum_context_len=32768,
+            projected_output_request_indices=tuple(range(512)),
+        ),
+    )
+
+    assert len(encode_scheduler_state_snapshot(snapshot)) - baseline_size < 4 * 1024
+
+
+def test_native_minimum_snapshot_version_waits_without_holding_gil():
+    worker = _make_worker()
+    first = _build_watcher_snapshot(version=20, created_at=20.0)
+    second = _build_watcher_snapshot(version=21, created_at=21.0)
+    worker.update_snapshot(encode_scheduler_state_snapshot(first))
+
+    def _publish_second() -> None:
+        time.sleep(0.02)
+        worker.update_snapshot(encode_scheduler_state_snapshot(second))
+
+    publisher = threading.Thread(target=_publish_second)
+    publisher.start()
+    summary = worker.run_simulation_on_latest_snapshot(
+        4,
+        "prefill_done",
+        (),
+        21,
+        500,
+    )
+    publisher.join()
+
+    assert summary is not None
+    assert int(summary[0]) == 21
 
 
 def test_native_snapshot_watcher_parses_initial_snapshot():
@@ -519,7 +840,9 @@ def test_native_snapshot_watcher_converges_to_latest_version():
                 version=version,
                 created_at=float(version),
             )
-            assert publisher.publish(snapshot, encode_scheduler_state_snapshot(snapshot))
+            assert publisher.publish(
+                snapshot, encode_scheduler_state_snapshot(snapshot)
+            )
 
         summary = _wait_for_parsed_version(worker, 35)
         assert summary is not None

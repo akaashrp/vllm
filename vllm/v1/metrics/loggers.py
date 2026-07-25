@@ -245,13 +245,14 @@ class PerRequestWaitTimeLogger(StatLoggerBase):
             req_id = getattr(finished_req, "request_id", "")
             message = (
                 "vllm.per_request_latency model=%s engine=%s request_id=%s "
-                "queue_ms=%.6f prefill_s=%.6f decode_s=%.6f "
+                "queue_ms=%.6f ttft_s=%.6f prefill_s=%.6f decode_s=%.6f "
                 "inference_s=%.6f e2e_s=%.6f"
             ) % (
                 self.model_name,
                 engine_idx,
                 req_id,
                 finished_req.queued_time * 1000,
+                finished_req.first_token_latency,
                 finished_req.prefill_time,
                 finished_req.decode_time,
                 finished_req.inference_time,

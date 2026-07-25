@@ -44,6 +44,7 @@ class SchedulerConfigSnapshot:
     # num_lookahead_slots: int # speculative decoding
     # num_lookahead_tokens: int # speculative decoding
     policy: str
+    batch_time_feature_set: str = "legacy"
 
 @dataclass(slots=True)
 class SchedulerKVCacheSnapshot:
@@ -57,6 +58,20 @@ class SchedulerKVCacheSnapshot:
 @dataclass(slots=True)
 class SchedulerParallelSnapshot:
     decode_context_parallel_size: int
+
+
+@dataclass(slots=True)
+class InflightBatchSnapshot:
+    """Minimal description of the batch executing after a planned snapshot."""
+
+    batch_prefill_tokens: int
+    batch_prefill_tokens_sq: int
+    batch_decode_tokens: int
+    batch_total_context_len: int
+    batch_sq_sum_context_len: int
+    projected_output_request_indices: Tuple[int, ...]
+    batch_prefill_x_processed_ctx_sum: int = 0
+
 
 @dataclass(slots=True)
 class SchedulerStateSnapshot:
@@ -81,4 +96,6 @@ class SchedulerStateSnapshot:
     decode_backlog_total_tokens: int = 0
     running_context_length_sum_snapshot: int = 0
     running_context_length_sq_sum_snapshot: int = 0
+    decode_reserve_tokens: int = 0
+    inflight_batch: Optional[InflightBatchSnapshot] = None
     build_latency_ms: float = 0.0

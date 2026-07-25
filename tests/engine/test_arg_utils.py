@@ -287,6 +287,32 @@ def test_prefix_cache_default():
     assert not engine_args.enable_prefix_caching
 
 
+def test_batch_time_feature_set_from_cli(monkeypatch):
+    import vllm.platforms
+
+    platform = vllm.platforms._current_platform
+    assert platform is not None
+    monkeypatch.setattr(platform, "device_type", "cpu")
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser(exit_on_error=False))
+    args = parser.parse_args(
+        [
+            "--simulation-batch-time-feature-set",
+            "cross_term",
+            "--simulation-prefill-x-context-coeff",
+            "4.5e-10",
+        ]
+    )
+    engine_args = EngineArgs.from_cli_args(args=args)
+
+    assert engine_args.simulation_batch_time_feature_set == "cross_term"
+    assert engine_args.simulation_prefill_x_context_coeff == pytest.approx(4.5e-10)
+
+    with pytest.raises(ArgumentError):
+        parser.parse_args(
+            ["--simulation-batch-time-feature-set", "unsupported"]
+        )
+
+
 @pytest.mark.parametrize(
     ("arg", "expected", "option"),
     [
