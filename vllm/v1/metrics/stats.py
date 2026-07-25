@@ -118,6 +118,8 @@ class FinishedRequestStats:
     decode_time: float = 0.0
     mean_time_per_output_token: float = 0.0
     first_token_latency: float = 0.0
+    queued_ts: float = 0.0
+    first_token_ts: float = 0.0
 
 
 class IterationStats:
@@ -249,6 +251,8 @@ class IterationStats:
             inference_time=inference_time,
             decode_time=decode_time,
             mean_time_per_output_token=mean_time_per_output_token,
+            queued_ts=req_stats.queued_ts,
+            first_token_ts=req_stats.first_token_ts,
         )
         self.finished_requests.append(finished_req)
 

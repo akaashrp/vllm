@@ -246,7 +246,8 @@ class PerRequestWaitTimeLogger(StatLoggerBase):
             message = (
                 "vllm.per_request_latency model=%s engine=%s request_id=%s "
                 "queue_ms=%.6f ttft_s=%.6f prefill_s=%.6f decode_s=%.6f "
-                "inference_s=%.6f e2e_s=%.6f"
+                "inference_s=%.6f e2e_s=%.6f queued_ts_s=%.9f "
+                "first_token_ts_s=%.9f"
             ) % (
                 self.model_name,
                 engine_idx,
@@ -257,6 +258,8 @@ class PerRequestWaitTimeLogger(StatLoggerBase):
                 finished_req.decode_time,
                 finished_req.inference_time,
                 finished_req.e2e_latency,
+                finished_req.queued_ts,
+                finished_req.first_token_ts,
             )
             # self._logger.info("%s", message)
             if self._file_writer:

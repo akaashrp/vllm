@@ -51,7 +51,10 @@ def test_finished_request_preserves_first_token_latency():
     )
 
     assert len(iteration_stats.finished_requests) == 1
-    assert iteration_stats.finished_requests[0].first_token_latency == 3.25
+    finished = iteration_stats.finished_requests[0]
+    assert finished.first_token_latency == 3.25
+    assert finished.queued_ts == 2.0
+    assert finished.first_token_ts == 4.0
 
 
 def test_per_request_logger_emits_exact_first_token_latency():
@@ -71,6 +74,8 @@ def test_per_request_logger_emits_exact_first_token_latency():
             finish_reason=FinishReason.STOP,
             request_id="request-1",
             first_token_latency=0.125,
+            queued_ts=2.0,
+            first_token_ts=4.0,
         )
     )
 
@@ -79,3 +84,5 @@ def test_per_request_logger_emits_exact_first_token_latency():
     assert len(logger._file_writer.messages) == 1
     assert "request_id=request-1" in logger._file_writer.messages[0]
     assert "ttft_s=0.125000" in logger._file_writer.messages[0]
+    assert "queued_ts_s=2.000000000" in logger._file_writer.messages[0]
+    assert "first_token_ts_s=4.000000000" in logger._file_writer.messages[0]
