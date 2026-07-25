@@ -93,6 +93,7 @@ class RequestStateStats:
     arrival_time: float = 0.0
 
     # These are engine core timestamps (monotonic)
+    ready_ts: float = 0.0
     queued_ts: float = 0.0
     scheduled_ts: float = 0.0
     first_token_ts: float = 0.0
@@ -118,6 +119,7 @@ class FinishedRequestStats:
     decode_time: float = 0.0
     mean_time_per_output_token: float = 0.0
     first_token_latency: float = 0.0
+    ready_ts: float = 0.0
     queued_ts: float = 0.0
     first_token_ts: float = 0.0
 
@@ -193,8 +195,11 @@ class IterationStats:
         # Avoid circular dependency
         from vllm.v1.engine import EngineCoreEventType
 
+        ready_event_type = getattr(EngineCoreEventType, "READY", None)
         for event in events:
-            if event.type == EngineCoreEventType.QUEUED:
+            if ready_event_type is not None and event.type == ready_event_type:
+                req_stats.ready_ts = event.timestamp
+            elif event.type == EngineCoreEventType.QUEUED:
                 req_stats.queued_ts = event.timestamp
                 if lora_stats is not None:
                     lora_stats.waiting_requests.add(req_id)
@@ -251,6 +256,7 @@ class IterationStats:
             inference_time=inference_time,
             decode_time=decode_time,
             mean_time_per_output_token=mean_time_per_output_token,
+            ready_ts=req_stats.ready_ts,
             queued_ts=req_stats.queued_ts,
             first_token_ts=req_stats.first_token_ts,
         )

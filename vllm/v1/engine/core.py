@@ -49,6 +49,7 @@ from vllm.v1.core.sched.snapshot_serialization import (
     encode_scheduler_state_snapshot,
 )
 from vllm.v1.engine import (
+    EngineCoreEventType,
     EngineCoreOutputs,
     EngineCoreRequest,
     EngineCoreRequestType,
@@ -895,6 +896,8 @@ class EngineCore:
             # grammar compilation is async. Scheduler always checks grammar
             # compilation status before scheduling request.
             self.structured_output_manager.grammar_init(req)
+        if self.log_stats:
+            req.record_event(EngineCoreEventType.READY)
         return req, request.current_wave
 
 
