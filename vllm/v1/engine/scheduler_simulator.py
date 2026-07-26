@@ -378,10 +378,13 @@ class SimulationContext:
         self.overlay_request_count = 0
         self.overlay_request_ids: list[str] = []
         self.observed_pending_request_ids: list[str] = []
-        self.future_arrivals: list[tuple[float, int, SimRequestState]] = []
+        self.future_arrivals: list[
+            tuple[float, float, int, SimRequestState]
+        ] = []
         self.next_future_arrival_index = 0
 
         arrival_order = 0
+        has_timestamped_pending = False
         for descriptor in pending_dispatches:
             if len(descriptor) == 4:
                 (
@@ -391,6 +394,7 @@ class SimulationContext:
                     completion_cap,
                 ) = descriptor
                 ready_at_s = simulation_timestamp
+                is_timestamped = False
             else:
                 (
                     request_id,
@@ -399,11 +403,17 @@ class SimulationContext:
                     completion_cap,
                     ready_at_s,
                 ) = descriptor
+                is_timestamped = float(ready_at_s) > 0.0
             if request_id in snapshot.requests:
                 self.observed_pending_request_ids.append(request_id)
                 continue
-            ready_at_s = max(float(ready_at_s), simulation_timestamp)
-            ready_time_ms = (ready_at_s - simulation_timestamp) * 1000.0
+            ready_at_s = float(ready_at_s)
+            if not is_timestamped:
+                ready_at_s = simulation_timestamp
+            ready_time_ms = max(
+                0.0,
+                (ready_at_s - simulation_timestamp) * 1000.0,
+            )
             request = self._build_synthetic_request(
                 request_id=request_id,
                 prompt_tokens=prompt_tokens,
@@ -411,12 +421,14 @@ class SimulationContext:
                 completion_cap=completion_cap,
                 arrival_time=ready_at_s,
             )
-            if ready_time_ms <= 0.0:
+            if not is_timestamped:
                 self._add_waiting_request(request)
             else:
+                has_timestamped_pending = True
                 self._add_future_request(
                     request,
                     ready_time_ms=ready_time_ms,
+                    arrival_time_s=ready_at_s,
                     arrival_order=arrival_order,
                 )
             arrival_order += 1
@@ -438,16 +450,17 @@ class SimulationContext:
                 arrival_time=probe_ready_at_s,
             )
             probe.num_output_target_tokens = 1
-            if probe_ready_delay_ms <= 0.0:
+            if probe_ready_delay_ms <= 0.0 and not has_timestamped_pending:
                 self._add_waiting_request(probe)
             else:
                 self._add_future_request(
                     probe,
                     ready_time_ms=probe_ready_delay_ms,
+                    arrival_time_s=probe_ready_at_s,
                     arrival_order=arrival_order,
                 )
             self.probe_request_id = PROBE_REQUEST_ID
-        self.future_arrivals.sort(key=lambda item: (item[0], item[1]))
+        self.future_arrivals.sort(key=lambda item: (item[1], item[2]))
 
     def summary_metadata(self) -> dict:
         def _is_visible(req: SimRequestState) -> bool:
@@ -507,7 +520,7 @@ class SimulationContext:
 
     def release_ready_arrivals(self) -> None:
         while self.next_future_arrival_index < len(self.future_arrivals):
-            ready_time_ms, _, request = self.future_arrivals[
+            ready_time_ms, _, _, request = self.future_arrivals[
                 self.next_future_arrival_index
             ]
             if ready_time_ms > self.current_time_ms:
@@ -575,11 +588,17 @@ class SimulationContext:
         request: RequestStateSnapshot,
         *,
         ready_time_ms: float,
+        arrival_time_s: float,
         arrival_order: int,
     ) -> None:
         simulated = self._register_synthetic_request(request)
         self.future_arrivals.append(
-            (max(0.0, float(ready_time_ms)), arrival_order, simulated)
+            (
+                max(0.0, float(ready_time_ms)),
+                float(arrival_time_s),
+                arrival_order,
+                simulated,
+            )
         )
 
     def _register_synthetic_request(

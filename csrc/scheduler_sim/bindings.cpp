@@ -367,6 +367,7 @@ class SimRequestState;
 
 struct FutureArrivalNative {
   double ready_time_ms = 0.0;
+  double arrival_time_s = 0.0;
   int64_t arrival_order = 0;
   SimRequestState* request = nullptr;
 };
@@ -540,24 +541,28 @@ class SimulationContext {
         static_cast<int64_t>(snapshot.waiting_request_ids.size());
 
     int64_t arrival_order = 0;
+    bool has_timestamped_pending = false;
     for (const auto& pending : pending_dispatches) {
       if (snapshot.requests.find(pending.request_id) !=
           snapshot.requests.end()) {
         observed_pending_request_ids_.push_back(pending.request_id);
         continue;
       }
+      const bool is_timestamped = pending.ready_at_s > 0.0;
       const double ready_at_s =
-          std::max(pending.ready_at_s, simulation_timestamp);
+          is_timestamped ? pending.ready_at_s : simulation_timestamp;
       const double ready_time_ms =
-          (ready_at_s - simulation_timestamp) * 1000.0;
+          std::max(0.0, (ready_at_s - simulation_timestamp) * 1000.0);
       RequestStateSnapshotNative request =
           BuildSyntheticRequest(pending.request_id, pending.prompt_tokens,
                                 pending.predicted_output_tokens,
                                 pending.completion_cap, ready_at_s);
-      if (ready_time_ms <= 0.0) {
+      if (!is_timestamped) {
         add_waiting_request(std::move(request));
       } else {
-        add_future_request(std::move(request), ready_time_ms, arrival_order);
+        has_timestamped_pending = true;
+        add_future_request(std::move(request), ready_time_ms, ready_at_s,
+                           arrival_order);
       }
       ++arrival_order;
       ++overlay_request_count_;
@@ -575,18 +580,18 @@ class SimulationContext {
           kProbeRequestId, *probe_prompt_tokens, 0.0, 1, probe_ready_at_s);
       probe.num_output_target_tokens = 1;
       probe.max_tokens = 1;
-      if (probe_ready_delay_ms <= 0.0) {
+      if (probe_ready_delay_ms <= 0.0 && !has_timestamped_pending) {
         add_waiting_request(std::move(probe));
       } else {
         add_future_request(std::move(probe), probe_ready_delay_ms,
-                           arrival_order);
+                           probe_ready_at_s, arrival_order);
       }
     }
     std::stable_sort(
         future_arrivals_.begin(), future_arrivals_.end(),
         [](const FutureArrivalNative& lhs, const FutureArrivalNative& rhs) {
-          if (lhs.ready_time_ms != rhs.ready_time_ms) {
-            return lhs.ready_time_ms < rhs.ready_time_ms;
+          if (lhs.arrival_time_s != rhs.arrival_time_s) {
+            return lhs.arrival_time_s < rhs.arrival_time_s;
           }
           return lhs.arrival_order < rhs.arrival_order;
         });
@@ -884,11 +889,13 @@ class SimulationContext {
   }
 
   void add_future_request(RequestStateSnapshotNative request,
-                          double ready_time_ms, int64_t arrival_order) {
+                          double ready_time_ms, double arrival_time_s,
+                          int64_t arrival_order) {
     SimRequestState* simulated =
         register_synthetic_request(std::move(request));
     future_arrivals_.push_back(FutureArrivalNative{
-        std::max(0.0, ready_time_ms), arrival_order, simulated});
+        std::max(0.0, ready_time_ms), arrival_time_s, arrival_order,
+        simulated});
   }
 
   SimRequestState* find_request(const std::string& request_id) {
