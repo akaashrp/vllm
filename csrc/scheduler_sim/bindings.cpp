@@ -352,6 +352,7 @@ struct PendingDispatchNative {
   int64_t prompt_tokens = 0;
   double predicted_output_tokens = 0.0;
   int64_t completion_cap = 0;
+  double ready_at_s = 0.0;
 };
 
 enum class SimulationStopModeNative {
@@ -361,6 +362,14 @@ enum class SimulationStopModeNative {
 };
 
 static constexpr char kProbeRequestId[] = "__PROBE__";
+
+class SimRequestState;
+
+struct FutureArrivalNative {
+  double ready_time_ms = 0.0;
+  int64_t arrival_order = 0;
+  SimRequestState* request = nullptr;
+};
 
 class SimRequestState {
  public:
@@ -496,6 +505,8 @@ class SimulationContext {
       const SchedulerStateSnapshotNative& snapshot,
       const std::vector<PendingDispatchNative>& pending_dispatches = {},
       std::optional<int64_t> probe_prompt_tokens = std::nullopt,
+      double simulation_timestamp = 0.0,
+      double probe_ready_delay_ms = 0.0,
       bool collect_diagnostics = false)
       : snapshot_(snapshot),
         kv_free_blocks_(snapshot.kv_cache_config.kv_cache_free_blocks),
@@ -528,21 +539,27 @@ class SimulationContext {
     queued_at_snapshot_ =
         static_cast<int64_t>(snapshot.waiting_request_ids.size());
 
-    double next_arrival = 0.0;
-    for (const auto& entry : snapshot.requests) {
-      next_arrival = std::max(next_arrival, entry.second.arrival_time);
-    }
+    int64_t arrival_order = 0;
     for (const auto& pending : pending_dispatches) {
       if (snapshot.requests.find(pending.request_id) !=
           snapshot.requests.end()) {
         observed_pending_request_ids_.push_back(pending.request_id);
         continue;
       }
+      const double ready_at_s =
+          std::max(pending.ready_at_s, simulation_timestamp);
+      const double ready_time_ms =
+          (ready_at_s - simulation_timestamp) * 1000.0;
       RequestStateSnapshotNative request =
           BuildSyntheticRequest(pending.request_id, pending.prompt_tokens,
                                 pending.predicted_output_tokens,
-                                pending.completion_cap, ++next_arrival);
-      add_waiting_request(std::move(request));
+                                pending.completion_cap, ready_at_s);
+      if (ready_time_ms <= 0.0) {
+        add_waiting_request(std::move(request));
+      } else {
+        add_future_request(std::move(request), ready_time_ms, arrival_order);
+      }
+      ++arrival_order;
       ++overlay_request_count_;
       if (collect_diagnostics) {
         overlay_request_ids_.push_back(pending.request_id);
@@ -551,12 +568,28 @@ class SimulationContext {
     }
     if (probe_prompt_tokens.has_value()) {
       probe_request_id_ = std::string(kProbeRequestId);
+      probe_ready_delay_ms = std::max(0.0, probe_ready_delay_ms);
+      const double probe_ready_at_s =
+          simulation_timestamp + probe_ready_delay_ms / 1000.0;
       RequestStateSnapshotNative probe = BuildSyntheticRequest(
-          kProbeRequestId, *probe_prompt_tokens, 0.0, 1, ++next_arrival);
+          kProbeRequestId, *probe_prompt_tokens, 0.0, 1, probe_ready_at_s);
       probe.num_output_target_tokens = 1;
       probe.max_tokens = 1;
-      add_waiting_request(std::move(probe));
+      if (probe_ready_delay_ms <= 0.0) {
+        add_waiting_request(std::move(probe));
+      } else {
+        add_future_request(std::move(probe), probe_ready_delay_ms,
+                           arrival_order);
+      }
     }
+    std::stable_sort(
+        future_arrivals_.begin(), future_arrivals_.end(),
+        [](const FutureArrivalNative& lhs, const FutureArrivalNative& rhs) {
+          if (lhs.ready_time_ms != rhs.ready_time_ms) {
+            return lhs.ready_time_ms < rhs.ready_time_ms;
+          }
+          return lhs.arrival_order < rhs.arrival_order;
+        });
   }
 
   const SchedulerStateSnapshotNative& snapshot() const { return snapshot_; }
@@ -588,6 +621,32 @@ class SimulationContext {
     return std::move(observed_pending_request_ids_);
   }
   int64_t overlay_request_count() const { return overlay_request_count_; }
+
+  bool has_pending_requests() const {
+    if (!running_.empty() || !waiting_.empty()) {
+      return true;
+    }
+    return next_future_arrival_index_ < future_arrivals_.size();
+  }
+
+  void release_ready_arrivals() {
+    while (next_future_arrival_index_ < future_arrivals_.size()) {
+      const FutureArrivalNative& arrival =
+          future_arrivals_[next_future_arrival_index_];
+      if (arrival.ready_time_ms > current_time_ms_) {
+        break;
+      }
+      waiting_.push_back(arrival.request);
+      ++next_future_arrival_index_;
+    }
+  }
+
+  std::optional<double> next_arrival_time_ms() const {
+    if (next_future_arrival_index_ >= future_arrivals_.size()) {
+      return std::nullopt;
+    }
+    return future_arrivals_[next_future_arrival_index_].ready_time_ms;
+  }
 
   int64_t visible_running_size() const {
     int64_t total = 0;
@@ -807,7 +866,8 @@ class SimulationContext {
     return request;
   }
 
-  void add_waiting_request(RequestStateSnapshotNative request) {
+  SimRequestState* register_synthetic_request(
+      RequestStateSnapshotNative request) {
     const std::string request_id = request.request_id;
     auto [it, inserted] =
         requests_.emplace(request_id, SimRequestState(request));
@@ -816,7 +876,19 @@ class SimulationContext {
     }
     kv_allocations_.emplace(request_id,
                             std::vector<int64_t>(num_kv_groups(), 0));
-    waiting_.push_back(&it->second);
+    return &it->second;
+  }
+
+  void add_waiting_request(RequestStateSnapshotNative request) {
+    waiting_.push_back(register_synthetic_request(std::move(request)));
+  }
+
+  void add_future_request(RequestStateSnapshotNative request,
+                          double ready_time_ms, int64_t arrival_order) {
+    SimRequestState* simulated =
+        register_synthetic_request(std::move(request));
+    future_arrivals_.push_back(FutureArrivalNative{
+        std::max(0.0, ready_time_ms), arrival_order, simulated});
   }
 
   SimRequestState* find_request(const std::string& request_id) {
@@ -843,6 +915,8 @@ class SimulationContext {
   int64_t overlay_request_count_ = 0;
   std::vector<std::string> overlay_request_ids_;
   std::vector<std::string> observed_pending_request_ids_;
+  std::vector<FutureArrivalNative> future_arrivals_;
+  size_t next_future_arrival_index_ = 0;
   std::vector<int64_t> block_requirement_scratch_;
   std::vector<int64_t> block_additional_scratch_;
 
@@ -1150,20 +1224,24 @@ static std::vector<PendingDispatchNative> ParsePendingDispatches(
   std::unordered_set<std::string> request_ids;
   for (const py::handle& item : values) {
     py::tuple descriptor = py::cast<py::tuple>(item);
-    if (descriptor.size() != 4) {
+    if (descriptor.size() != 4 && descriptor.size() != 5) {
       throw std::runtime_error(
-          "Pending dispatch descriptors must contain four fields");
+          "Pending dispatch descriptors must contain four or five fields");
     }
     PendingDispatchNative parsed;
     parsed.request_id = py::cast<std::string>(descriptor[0]);
     parsed.prompt_tokens = py::cast<int64_t>(descriptor[1]);
     parsed.predicted_output_tokens = py::cast<double>(descriptor[2]);
     parsed.completion_cap = py::cast<int64_t>(descriptor[3]);
+    if (descriptor.size() == 5) {
+      parsed.ready_at_s = py::cast<double>(descriptor[4]);
+    }
     if (parsed.request_id.empty()) {
       throw std::runtime_error("Pending dispatch request ID must not be empty");
     }
     if (parsed.prompt_tokens < 0 || parsed.completion_cap <= 0 ||
-        !std::isfinite(parsed.predicted_output_tokens)) {
+        !std::isfinite(parsed.predicted_output_tokens) ||
+        !std::isfinite(parsed.ready_at_s) || parsed.ready_at_s < 0.0) {
       throw std::runtime_error("Invalid pending dispatch descriptor");
     }
     if (!request_ids.insert(parsed.request_id).second) {
@@ -1608,14 +1686,16 @@ static SimulationRunNative RunSimulationNative(
     SimulationStopModeNative stop_mode = SimulationStopModeNative::kDrain,
     const std::vector<PendingDispatchNative>& pending_dispatches = {},
     std::optional<double> simulation_now = std::nullopt,
+    double probe_ready_delay_ms = 0.0,
     bool collect_diagnostics = false) {
   if (!simulation_now.has_value()) {
     simulation_now = std::chrono::duration<double>(
                          std::chrono::steady_clock::now().time_since_epoch())
                          .count();
   }
-  SimulationContext state(snapshot, pending_dispatches, prompt_tokens_override,
-                          collect_diagnostics);
+  SimulationContext state(
+      snapshot, pending_dispatches, prompt_tokens_override, *simulation_now,
+      probe_ready_delay_ms, collect_diagnostics);
   SimulationRunNative result;
   const bool use_prefill_cross_term =
       UsesPrefillCrossTerm(snapshot.config.batch_time_feature_set);
@@ -1666,10 +1746,18 @@ static SimulationRunNative RunSimulationNative(
   const int max_idle_ticks = 4;
 
   while (true) {
+    state.release_ready_arrivals();
     auto batch = BuildNextBatch(state, use_prefill_cross_term);
     if (batch.batch_requests.empty()) {
+      std::optional<double> next_arrival_time_ms =
+          state.next_arrival_time_ms();
+      if (next_arrival_time_ms.has_value()) {
+        state.current_time_ms() =
+            std::max(state.current_time_ms(), *next_arrival_time_ms);
+        continue;
+      }
       if (stop_mode == SimulationStopModeNative::kDrain &&
-          state.running().empty() && state.waiting().empty()) {
+          !state.has_pending_requests()) {
         break;
       }
       idle_ticks += 1;
@@ -1722,7 +1810,7 @@ static SimulationRunNative RunSimulationNative(
       break;
     }
     if (stop_mode == SimulationStopModeNative::kDrain &&
-        state.running().empty() && state.waiting().empty()) {
+        !state.has_pending_requests()) {
       break;
     }
   }
@@ -2329,7 +2417,8 @@ class SchedulerSimulationWorkerStub {
       std::optional<int64_t> prompt_tokens = std::nullopt,
       std::optional<std::string> stop_mode = std::nullopt,
       py::iterable pending_dispatches = py::tuple(),
-      std::optional<double> simulation_now = std::nullopt) const {
+      std::optional<double> simulation_now = std::nullopt,
+      double probe_ready_delay_ms = 0.0) const {
     std::string buffer = snapshot_bytes;
     auto pending = ParsePendingDispatches(pending_dispatches);
     MsgpackParser parser(buffer.data(), buffer.size());
@@ -2346,7 +2435,7 @@ class SchedulerSimulationWorkerStub {
                                      prefill_sq_coeff_, decode_coeff_,
                                      sum_coeff_, sum_sq_coeff_, prompt_tokens,
                                      parsed_stop_mode, pending, simulation_now,
-                                     true);
+                                     probe_ready_delay_ms, true);
       }
       py::dict output = MetadataToPyDict(result.metadata);
       output.attr("update")(DiagnosticsToPyDict(result.diagnostics));
@@ -2366,7 +2455,7 @@ class SchedulerSimulationWorkerStub {
   py::object run_simulation_on_latest_snapshot(
       int64_t prompt_tokens, std::optional<std::string> stop_mode,
       py::iterable pending_dispatches, int64_t minimum_snapshot_version,
-      int64_t timeout_ms) {
+      int64_t timeout_ms, double probe_ready_delay_ms = 0.0) {
     if (prompt_tokens < 0) {
       throw std::runtime_error("prompt_tokens must be >= 0");
     }
@@ -2390,7 +2479,8 @@ class SchedulerSimulationWorkerStub {
           result = RunSimulationNative(
               *snapshot, intercept_, prefill_coeff_, prefill_sq_coeff_,
               decode_coeff_, sum_coeff_, sum_sq_coeff_, prompt_tokens,
-              parsed_stop_mode, pending, simulation_timestamp);
+              parsed_stop_mode, pending, simulation_timestamp,
+              probe_ready_delay_ms);
           auto run_end = std::chrono::steady_clock::now();
           sim_latency_ms =
               std::chrono::duration<double, std::milli>(run_end - run_start)
@@ -2839,13 +2929,16 @@ PYBIND11_MODULE(_scheduler_sim, m) {
            py::arg("snapshot_bytes"), py::arg("prompt_tokens") = py::none(),
            py::arg("stop_mode") = py::none(),
            py::arg("pending_dispatches") = py::tuple(),
-           py::arg("simulation_now") = py::none())
+           py::arg("simulation_now") = py::none(),
+           py::arg("probe_ready_delay_ms") = 0.0)
       .def("run_simulation_on_latest_snapshot",
            &vllm::scheduler_sim::SchedulerSimulationWorkerStub::
                run_simulation_on_latest_snapshot,
            py::arg("prompt_tokens"), py::arg("stop_mode") = py::none(),
            py::arg("pending_dispatches") = py::tuple(),
-           py::arg("minimum_snapshot_version") = 0, py::arg("timeout_ms") = 0)
+           py::arg("minimum_snapshot_version") = 0,
+           py::arg("timeout_ms") = 0,
+           py::arg("probe_ready_delay_ms") = 0.0)
       .def("latest_result_summary",
            &vllm::scheduler_sim::SchedulerSimulationWorkerStub::
                latest_result_summary)

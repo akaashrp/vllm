@@ -551,6 +551,121 @@ def test_native_pending_request_already_in_snapshot_is_not_duplicated():
     assert metadata["effective_num_requests"] == 2
 
 
+def test_native_probe_waits_for_predicted_readiness():
+    snapshot = _make_snapshot(
+        version=12,
+        created_at=100.0,
+        running_requests=[],
+        waiting_requests=[],
+    )
+    encoded = encode_scheduler_state_snapshot(snapshot)
+    worker = _make_worker()
+    python_worker = _make_python_worker()
+
+    immediate = worker.run_simulation_for_test(
+        encoded,
+        4,
+        "first_schedule",
+        (),
+        100.0,
+        0.0,
+    )
+    delayed = worker.run_simulation_for_test(
+        encoded,
+        4,
+        "first_schedule",
+        (),
+        100.0,
+        25.0,
+    )
+    python_delayed = python_worker.run_simulation(
+        snapshot,
+        prompt_tokens=4,
+        stop_mode="first_schedule",
+        simulation_now=100.0,
+        probe_ready_delay_ms=25.0,
+    )
+
+    assert delayed == python_delayed
+    assert immediate["estimated_wait_ms"] == 0.0
+    assert delayed["estimated_wait_ms"] == pytest.approx(25.0)
+
+
+def test_native_probe_admits_at_batch_boundary_after_readiness():
+    inflight = InflightBatchSnapshot(
+        batch_prefill_tokens=0,
+        batch_prefill_tokens_sq=0,
+        batch_decode_tokens=1,
+        batch_total_context_len=10,
+        batch_sq_sum_context_len=100,
+        projected_output_request_indices=(),
+    )
+    snapshot = _make_snapshot(
+        version=13,
+        created_at=100.0,
+        running_requests=[],
+        waiting_requests=[],
+        inflight_batch=inflight,
+    )
+    encoded = encode_scheduler_state_snapshot(snapshot)
+    worker = _make_worker()
+
+    ready_during_batch = worker.run_simulation_for_test(
+        encoded,
+        4,
+        "first_schedule",
+        (),
+        100.0,
+        200.0,
+    )
+    ready_after_batch = worker.run_simulation_for_test(
+        encoded,
+        4,
+        "first_schedule",
+        (),
+        100.0,
+        2000.0,
+    )
+
+    assert ready_during_batch["inflight_residual_batch_ms"] == pytest.approx(
+        1200.0
+    )
+    assert ready_during_batch["estimated_wait_ms"] == pytest.approx(1200.0)
+    assert ready_after_batch["estimated_wait_ms"] == pytest.approx(2000.0)
+
+
+def test_native_pending_and_probe_are_ordered_by_predicted_readiness():
+    snapshot = _make_snapshot(
+        version=14,
+        created_at=100.0,
+        running_requests=[],
+        waiting_requests=[],
+        max_num_seqs=1,
+    )
+    encoded = encode_scheduler_state_snapshot(snapshot)
+    worker = _make_worker()
+
+    pending_before_probe = worker.run_simulation_for_test(
+        encoded,
+        4,
+        "first_schedule",
+        (("pending", 4, 1.0, 1, 100.005),),
+        100.0,
+        10.0,
+    )
+    pending_after_probe = worker.run_simulation_for_test(
+        encoded,
+        4,
+        "first_schedule",
+        (("pending", 4, 1.0, 1, 100.020),),
+        100.0,
+        10.0,
+    )
+
+    assert pending_before_probe["estimated_wait_ms"] > 10.0
+    assert pending_after_probe["estimated_wait_ms"] == pytest.approx(10.0)
+
+
 def test_native_inflight_residual_decays_and_clamps_at_zero():
     inflight = InflightBatchSnapshot(
         batch_prefill_tokens=0,
@@ -561,7 +676,7 @@ def test_native_inflight_residual_decays_and_clamps_at_zero():
         projected_output_request_indices=(),
     )
     snapshot = _make_snapshot(
-        version=12,
+        version=15,
         created_at=100.0,
         running_requests=[],
         waiting_requests=[],
