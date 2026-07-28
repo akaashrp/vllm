@@ -355,6 +355,27 @@ struct PendingDispatchNative {
   double ready_at_s = 0.0;
 };
 
+static int64_t PendingDispatchOutputTarget(
+    const SchedulerStateSnapshotNative& snapshot,
+    const PendingDispatchNative& pending) {
+  const int64_t prompt_tokens = std::max<int64_t>(0, pending.prompt_tokens);
+  const int64_t model_cap =
+      std::max<int64_t>(1, snapshot.config.max_model_len - prompt_tokens);
+  const int64_t request_cap =
+      pending.completion_cap > 0
+          ? std::min<int64_t>(pending.completion_cap, model_cap)
+          : model_cap;
+  const int64_t predicted_target =
+      pending.predicted_output_tokens > 0.0
+          ? static_cast<int64_t>(std::ceil(pending.predicted_output_tokens))
+          : 1;
+  return std::min<int64_t>(
+      request_cap,
+      std::max<int64_t>(
+          1, predicted_target +
+                 std::max<int64_t>(1, snapshot.decode_reserve_tokens)));
+}
+
 enum class SimulationStopModeNative {
   kDrain,
   kFirstSchedule,
@@ -857,15 +878,15 @@ class SimulationContext {
         1, snapshot_.config.max_model_len - request.num_prompt_tokens);
     request.max_tokens =
         completion_cap > 0 ? std::min(completion_cap, model_cap) : model_cap;
-    int64_t predicted_target =
-        predicted_output_tokens > 0.0
-            ? static_cast<int64_t>(std::ceil(predicted_output_tokens))
-            : 1;
-    request.num_output_target_tokens = std::min<int64_t>(
-        request.max_tokens,
-        std::max<int64_t>(
-            1, predicted_target +
-                   std::max<int64_t>(1, snapshot_.decode_reserve_tokens)));
+    PendingDispatchNative pending{
+        request_id,
+        request.num_prompt_tokens,
+        predicted_output_tokens,
+        completion_cap,
+        arrival_time,
+    };
+    request.num_output_target_tokens =
+        PendingDispatchOutputTarget(snapshot_, pending);
     request.kv_block_counts.assign(
         snapshot_.kv_cache_config.kv_cache_groups.size(), 0);
     return request;
@@ -2395,6 +2416,9 @@ class SchedulerSimulationWorkerStub {
     std::shared_ptr<const SchedulerStateSnapshotNative> snapshot;
     std::vector<std::string> observed;
     int64_t effective_num_requests = 0;
+    int64_t pending_overlay_count = 0;
+    int64_t pending_prefill_backlog_tokens = 0;
+    int64_t pending_decode_backlog_tokens = 0;
     {
       py::gil_scoped_release release;
       snapshot = WaitForParsedSnapshot(minimum_snapshot_version, timeout_ms);
@@ -2407,6 +2431,11 @@ class SchedulerSimulationWorkerStub {
             observed.push_back(descriptor.request_id);
           } else {
             ++effective_num_requests;
+            ++pending_overlay_count;
+            pending_prefill_backlog_tokens +=
+                std::max<int64_t>(0, descriptor.prompt_tokens);
+            pending_decode_backlog_tokens +=
+                PendingDispatchOutputTarget(*snapshot, descriptor);
           }
         }
       }
@@ -2414,9 +2443,26 @@ class SchedulerSimulationWorkerStub {
     if (!snapshot) {
       return py::none();
     }
+    py::dict backlog;
+    backlog["prefill_backlog_snapshot_tokens"] =
+        snapshot->prefill_backlog_total_tokens;
+    backlog["decode_backlog_snapshot_tokens"] =
+        snapshot->decode_backlog_total_tokens;
+    backlog["pending_prefill_backlog_tokens"] =
+        pending_prefill_backlog_tokens;
+    backlog["pending_decode_backlog_tokens"] =
+        pending_decode_backlog_tokens;
+    backlog["prefill_backlog_total_tokens"] =
+        snapshot->prefill_backlog_total_tokens +
+        pending_prefill_backlog_tokens;
+    backlog["decode_backlog_total_tokens"] =
+        snapshot->decode_backlog_total_tokens +
+        pending_decode_backlog_tokens;
+    backlog["pending_overlay_count"] = pending_overlay_count;
+    backlog["decode_reserve_tokens"] = snapshot->decode_reserve_tokens;
     return py::make_tuple(snapshot->version, snapshot->created_at,
                           effective_num_requests, snapshot->build_latency_ms,
-                          observed);
+                          backlog, observed);
   }
 
   py::dict run_simulation_for_test(

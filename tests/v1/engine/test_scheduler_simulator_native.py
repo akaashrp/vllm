@@ -895,6 +895,42 @@ def test_native_minimum_snapshot_version_waits_without_holding_gil():
     assert int(summary[0]) == 21
 
 
+def test_native_snapshot_summary_overlays_only_unobserved_predicted_work():
+    snapshot = replace(
+        _build_snapshot(),
+        prefill_backlog_total_tokens=11,
+        decode_backlog_total_tokens=13,
+        decode_reserve_tokens=3,
+    )
+    worker = _make_worker()
+    worker.update_snapshot(encode_scheduler_state_snapshot(snapshot))
+
+    summary = worker.snapshot_summary_on_latest_snapshot(
+        (
+            ("req-1", 99, 99.0, 100, 0.0),
+            ("pending", 10, 4.2, 6, 0.0),
+        ),
+        snapshot.version,
+        100,
+    )
+
+    assert summary is not None
+    assert int(summary[2]) == 2
+    backlog = dict(summary[4])
+    assert backlog == {
+        "prefill_backlog_snapshot_tokens": 11,
+        "decode_backlog_snapshot_tokens": 13,
+        "pending_prefill_backlog_tokens": 10,
+        # ceil(4.2) + reserve(3) is capped by completion_cap=6.
+        "pending_decode_backlog_tokens": 6,
+        "prefill_backlog_total_tokens": 21,
+        "decode_backlog_total_tokens": 19,
+        "pending_overlay_count": 1,
+        "decode_reserve_tokens": 3,
+    }
+    assert tuple(summary[5]) == ("req-1",)
+
+
 def test_native_snapshot_watcher_parses_initial_snapshot():
     snapshot = _build_watcher_snapshot(version=21, created_at=12.5)
     payload = encode_scheduler_state_snapshot(snapshot)

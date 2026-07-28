@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from argparse import ArgumentError
+from types import SimpleNamespace
 
 import pytest
 
 from vllm import envs
 from vllm.config import VllmConfig
+from vllm.engine import arg_utils
 from vllm.engine.arg_utils import EngineArgs
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils import FlexibleArgumentParser
@@ -53,6 +55,37 @@ def test_prefix_caching_from_cli():
     parser.exit_on_error = False
     with pytest.raises(ArgumentError):
         args = parser.parse_args(["--prefix-caching-hash-algo", "invalid"])
+
+
+def test_v1_chunked_prefill_default_preserves_explicit_override(monkeypatch):
+    platform = SimpleNamespace(
+        get_device_total_memory=lambda: 32 * 1024**3,
+        get_device_name=lambda: "Tesla V100",
+        is_tpu=lambda: False,
+        is_cpu=lambda: False,
+    )
+    monkeypatch.setattr(arg_utils, "current_platform", platform)
+    model_config = SimpleNamespace(
+        runner_type="generate",
+        is_hybrid=False,
+        max_model_len=40960,
+    )
+
+    explicit_off = EngineArgs(
+        enable_chunked_prefill=False,
+        max_num_batched_tokens=49152,
+        max_num_seqs=64,
+    )
+    explicit_off._set_default_args(None, model_config)
+    assert explicit_off.enable_chunked_prefill is False
+
+    unspecified = EngineArgs(
+        enable_chunked_prefill=None,
+        max_num_batched_tokens=49152,
+        max_num_seqs=64,
+    )
+    unspecified._set_default_args(None, model_config)
+    assert unspecified.enable_chunked_prefill is True
 
 
 def test_defaults_with_usage_context():

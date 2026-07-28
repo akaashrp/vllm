@@ -1651,7 +1651,9 @@ class NativeSchedulerSimulationWorker:
         pending_dispatches: tuple[PendingDispatch, ...] = (),
         minimum_snapshot_version: int = 0,
         timeout_ms: int = 0,
-    ) -> Optional[tuple[int, float, int, float, tuple[str, ...]]]:
+    ) -> Optional[
+        tuple[int, float, int, float, dict[str, int], tuple[str, ...]]
+    ]:
         summary_fn = getattr(
             self._worker,
             "snapshot_summary_on_latest_snapshot",
@@ -1666,12 +1668,20 @@ class NativeSchedulerSimulationWorker:
         )
         if summary is None:
             return None
-        version, timestamp, count, build_latency_ms, observed_ids = summary
+        (
+            version,
+            timestamp,
+            count,
+            build_latency_ms,
+            backlog_summary,
+            observed_ids,
+        ) = summary
         return (
             int(version),
             float(timestamp),
             int(count),
             float(build_latency_ms),
+            {str(key): int(value) for key, value in dict(backlog_summary).items()},
             tuple(observed_ids),
         )
 
