@@ -143,6 +143,19 @@ class PromptFeatureExtractor:
     )
     _XML_RE = re.compile(r"<[^>]+>")
     _HF_CACHE_MODEL_RE = re.compile(r"models--[^/]+--([^/]+)", re.IGNORECASE)
+    _CANONICAL_MODEL_PATTERNS = (
+        (
+            "qwen3",
+            re.compile(r"qwen[-_]?3[-_]?([0-9]+(?:\.[0-9]+)?)b", re.IGNORECASE),
+        ),
+        (
+            "ministral3",
+            re.compile(
+                r"ministral[-_]?3[-_]?([0-9]+(?:\.[0-9]+)?)b",
+                re.IGNORECASE,
+            ),
+        ),
+    )
     _LIST_KEYWORDS = re.compile(r"\b(list|bullet|enumerate|steps?)\b", re.IGNORECASE)
     _SUMMARY_KEYWORDS = re.compile(r"\b(summary|summarize|synopsis|tl;dr)\b", re.IGNORECASE)
     _EXPLAIN_KEYWORDS = re.compile(r"\b(explain|reason|why)\b", re.IGNORECASE)
@@ -234,6 +247,11 @@ class PromptFeatureExtractor:
             model_bits = [bit for bit in normalized.split("--") if bit]
             if model_bits:
                 add(model_bits[-1])
+
+        for family, pattern in cls._CANONICAL_MODEL_PATTERNS:
+            for match in pattern.finditer(normalized):
+                size = match.group(1).rstrip("0").rstrip(".")
+                add(f"{family}-{size}b")
 
         return aliases
 
