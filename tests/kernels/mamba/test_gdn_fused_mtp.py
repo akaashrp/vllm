@@ -97,7 +97,6 @@ def _build_layer(
     dt_bias: torch.Tensor,
     conv_weight: torch.Tensor,
     norm_weight: torch.Tensor,
-    gqa_interleaved_layout: bool,
 ):
     layer = types.SimpleNamespace(
         prefix=PREFIX,
@@ -118,7 +117,6 @@ def _build_layer(
         norm=_TestGatedNorm(norm_weight),
         layer_norm_epsilon=EPS,
         gdn_decode_kernel="cuda",
-        gqa_interleaved_layout=gqa_interleaved_layout,
     )
     with set_current_vllm_config(vllm_config):
         layer.chunk_gated_delta_rule = ChunkGatedDeltaRule()
@@ -131,87 +129,20 @@ def _build_layer(
         "_rms_norm_gated_cuda",
         "_forward_core_fused_norm",
         "_forward_core_fused_norm_packed",
-        "prepare_gdn_attention_core_inputs",
         "split_ba",
     ):
-        method = getattr(QwenGatedDeltaNetAttention, name)
-        if name == "prepare_gdn_attention_core_inputs":
-            method = method.__wrapped__
         setattr(
             layer,
             name,
-            types.MethodType(method, layer),
+            types.MethodType(getattr(QwenGatedDeltaNetAttention, name), layer),
         )
     return layer
 
 
-def _pack_projected_inputs(
-    mixed_qkv: torch.Tensor,
-    output_gate: torch.Tensor,
-    b: torch.Tensor,
-    a: torch.Tensor,
-    *,
-    interleaved: bool,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    if not interleaved:
-        return (
-            torch.cat((mixed_qkv, output_gate.flatten(1)), dim=-1),
-            torch.cat((b, a), dim=-1),
-        )
-
-    num_tokens = mixed_qkv.shape[0]
-    q, k, v = mixed_qkv.split((H * K, H * K, HV * V), dim=-1)
-    value_heads_per_key_head = HV // H
-    q = q.view(num_tokens, H, K)
-    k = k.view(num_tokens, H, K)
-    v = v.view(num_tokens, H, value_heads_per_key_head * V)
-    z = output_gate.view(num_tokens, H, value_heads_per_key_head * V)
-    mixed_qkvz = torch.cat((q, k, v, z), dim=-1).flatten(1)
-
-    b = b.view(num_tokens, H, value_heads_per_key_head)
-    a = a.view(num_tokens, H, value_heads_per_key_head)
-    ba = torch.cat((b, a), dim=-1).flatten(1)
-    return mixed_qkvz, ba
-
-
-@torch.inference_mode()
-def test_compiled_interleaved_input_preparation() -> None:
-    """The compiled production helper restores logical QKV/Z/B/A ordering."""
-    torch.manual_seed(0)
-    device = torch.device("cuda")
-    num_tokens = 3
-    mixed_qkv = torch.randn(num_tokens, CONV_DIM, dtype=torch.bfloat16, device=device)
-    output_gate = torch.randn(num_tokens, HV, V, dtype=torch.bfloat16, device=device)
-    b = torch.randn(num_tokens, HV, dtype=torch.bfloat16, device=device)
-    a = torch.randn_like(b)
-    mixed_qkvz, ba = _pack_projected_inputs(
-        mixed_qkv, output_gate, b, a, interleaved=True
-    )
+def test_interleaved_layout_remains_cuda_ineligible() -> None:
+    """The rejected Qwen3-Next wrapper must continue to fall back to Triton."""
     layer = types.SimpleNamespace(
         gqa_interleaved_layout=True,
-        tp_size=1,
-        num_k_heads=H,
-        num_v_heads=HV,
-        head_k_dim=K,
-        head_v_dim=V,
-        key_dim=H * K,
-        value_dim=HV * V,
-    )
-
-    actual = QwenGatedDeltaNetAttention.prepare_gdn_attention_core_inputs(
-        layer, mixed_qkvz, ba, num_tokens
-    )
-    expected = (mixed_qkv, output_gate, b, a)
-    for actual_tensor, expected_tensor in zip(actual, expected):
-        torch.testing.assert_close(actual_tensor, expected_tensor, atol=0, rtol=0)
-
-
-@pytest.mark.parametrize("gqa_interleaved_layout", [False, True])
-def test_supported_layouts_are_cuda_eligible(gqa_interleaved_layout: bool) -> None:
-    """Both projection layouts can use the CUDA-selected GDN path."""
-    vllm_config = _make_vllm_config()
-    layer = types.SimpleNamespace(
-        gqa_interleaved_layout=gqa_interleaved_layout,
         head_k_dim=K,
         head_v_dim=V,
         num_k_heads=H,
@@ -220,9 +151,10 @@ def test_supported_layouts_are_cuda_eligible(gqa_interleaved_layout: bool) -> No
         get_state_dtype=lambda: (torch.bfloat16, torch.float32),
     )
     reason = QwenGatedDeltaNetAttention._fused_gdn_decode_unsupported_reason(
-        layer, vllm_config
+        layer, _make_vllm_config()
     )
-    assert reason is None
+    assert reason is not None
+    assert "non-interleaved GQA layout" in reason
 
 
 @torch.inference_mode()
@@ -294,14 +226,12 @@ def test_fused_forward_uses_packed_entrypoint() -> None:
         pytest.param([128], [1], [-1], 0, id="pure-decode"),
     ],
 )
-@pytest.mark.parametrize("gqa_interleaved_layout", [False, True])
 @torch.inference_mode()
 def test_fused_model_path_matches_reference(
     seq_lens: list[int],
     query_lens: list[int],
     draft_tokens: list[int],
     expected_fused_calls: int,
-    gqa_interleaved_layout: bool,
 ) -> None:
     """Fused MTP and its mixed/prefill/decode fallbacks match the reference."""
     torch.manual_seed(1)
@@ -368,13 +298,8 @@ def test_fused_model_path_matches_reference(
     output_gate = 0.1 * torch.randn(
         num_tokens, HV, V, dtype=torch.bfloat16, device=device
     )
-    mixed_qkvz, ba = _pack_projected_inputs(
-        mixed_qkv,
-        output_gate,
-        b,
-        a,
-        interleaved=gqa_interleaved_layout,
-    )
+    mixed_qkvz = torch.cat((mixed_qkv, output_gate.flatten(1)), dim=-1)
+    ba = torch.cat((b, a), dim=-1)
     context = types.SimpleNamespace(attn_metadata={PREFIX: metadata})
 
     reference_layer = _build_layer(
@@ -385,7 +310,6 @@ def test_fused_model_path_matches_reference(
         dt_bias,
         conv_weight,
         norm_weight,
-        gqa_interleaved_layout,
     )
     reference_out = torch.zeros_like(output_gate)
     with patch.object(
@@ -407,7 +331,6 @@ def test_fused_model_path_matches_reference(
         dt_bias,
         conv_weight,
         norm_weight,
-        gqa_interleaved_layout,
     )
     context.no_compile_layers = {PREFIX: fused_layer}
     fused_out = torch.zeros_like(output_gate)
