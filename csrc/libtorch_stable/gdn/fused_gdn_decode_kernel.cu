@@ -186,7 +186,8 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
     return;
   }
 
-  const int key_head = value_head / 8;
+  const int value_heads_per_key_head = HV / H;
+  const int key_head = value_head / value_heads_per_key_head;
   __shared__ StateT shared_state[2][kChunkV][kDimK];
   __shared__ float shared_q[kMaxMtpTokens][kDimK];
   __shared__ float shared_k[kMaxMtpTokens][kDimK];
@@ -479,8 +480,9 @@ void fused_gdn_decode_post_conv_mtp(
   STD_TORCH_CHECK(key_width > 0 && key_width % (2 * kDimK) == 0,
                   "mixed_qkv width is inconsistent with state");
   const int num_key_heads = static_cast<int>(key_width / (2 * kDimK));
-  STD_TORCH_CHECK(num_value_heads == 8 * num_key_heads,
-                  "GDN decode MTP fusion requires HV/H=8");
+  STD_TORCH_CHECK(
+      num_value_heads >= num_key_heads && num_value_heads % num_key_heads == 0,
+      "GDN decode MTP fusion requires an integer HV/H ratio with HV >= H");
 
   STD_TORCH_CHECK(state_indices.dim() == 2 && state_indices.size(0) > 0 &&
                       state_indices.size(1) > 0 &&

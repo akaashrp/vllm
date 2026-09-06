@@ -514,9 +514,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     ) -> str | None:
         conv_state_dtype, recurrent_state_dtype = self.get_state_dtype()
         if (
-            self.gqa_interleaved_layout
-            or self.head_k_dim != 128
+            self.head_k_dim != 128
             or self.head_v_dim != 128
+            or self.num_v_heads < self.num_k_heads
+            or self.num_v_heads % self.num_k_heads != 0
             or self.norm.activation != "silu"
             or vllm_config.model_config.dtype != torch.bfloat16
             or conv_state_dtype != torch.bfloat16
@@ -525,9 +526,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         ):
             return (
                 "the fused CUDA kernel requires a BF16 GDN model with "
-                "K=V=128, SiLU gating, non-interleaved GQA layout, BF16 "
-                "convolution cache, BF16 or FP32 recurrent state, and a "
-                "GPU with compute capability 8.0+"
+                "K=V=128, an integer HV/H ratio with HV >= H, SiLU gating, "
+                "BF16 convolution cache, BF16 or FP32 recurrent state, and "
+                "a GPU with compute capability 8.0+"
             )
         if not hasattr(torch.ops._C, "fused_gdn_decode_post_conv_mtp"):
             return "torch.ops._C.fused_gdn_decode_post_conv_mtp is not built"
@@ -1772,21 +1773,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     ) -> None:
         forward_context = get_forward_context()
         attn_metadata_raw = forward_context.attn_metadata
-        qkv_size = (self.key_dim * 2 + self.value_dim) // self.tp_size
+        num_tokens = mixed_qkvz.shape[0]
+        mixed_qkv, output_gate, b, a = self.prepare_gdn_attention_core_inputs(
+            mixed_qkvz, ba, num_tokens
+        )
         if attn_metadata_raw is None:
-            self._warmup_prefill_kernels(mixed_qkvz[:, :qkv_size], 0)
+            self._warmup_prefill_kernels(mixed_qkv, 0)
             return
 
         assert isinstance(attn_metadata_raw, dict)
         attn_metadata = attn_metadata_raw[self.prefix]  # type: ignore[index]
         assert isinstance(attn_metadata, GDNAttentionMetadata)
-        mixed_qkv, output_gate_flat = mixed_qkvz.split(
-            [qkv_size, self.value_dim // self.tp_size], dim=-1
-        )
-        output_gate = output_gate_flat.reshape(
-            output_gate_flat.size(0), -1, self.head_v_dim
-        )
-        b, a = self.split_ba(ba)
         self._forward_core_fused_norm(
             mixed_qkv=mixed_qkv,
             b=b,
@@ -1805,7 +1802,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and attn_metadata.num_spec_decodes > 0
             and self.kv_cache[1].dtype in FUSED_GDN_STATE_DTYPES
             and self.gdn_decode_kernel == "cuda"
-            and self.num_v_heads == 8 * self.num_k_heads
+            and self.num_v_heads >= self.num_k_heads
+            and self.num_v_heads % self.num_k_heads == 0
             and state_indices is not None
             and state_indices.size(1) <= MAX_FUSED_GDN_MTP_TOKENS
             and hasattr(torch.ops._C, "fused_gdn_decode_post_conv_mtp")
