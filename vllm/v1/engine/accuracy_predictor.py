@@ -101,7 +101,7 @@ class AccuracyFeatureBuilder:
 
 
 class AccuracyPredictor:
-    """Thread-safe LightGBM scorer for raw accuracy estimates."""
+    """Thread-safe LightGBM or exported MLP scorer."""
 
     def __init__(
         self,
@@ -137,13 +137,22 @@ class AccuracyPredictor:
             feature_order=metadata.get("feature_order"),
         )
 
-        # Regression model saved by the updated trainer.
-        model_path = self._model_dir / "accuracy_model.txt"
-        if not model_path.exists():
-            raise FileNotFoundError(
-                f"Missing LightGBM model for accuracy predictor at {model_path}"
-            )
-        self._booster = lgb.Booster(model_file=str(model_path))
+        self._backend = metadata.get("predictor_backend", "lightgbm")
+        if self._backend == "numpy_mlp":
+            from vllm.v1.engine.mlp_predictor import NumpyMLP
+            if self._target_link != "identity":
+                raise ValueError("MLP quality artifacts require identity targets")
+            self._booster = NumpyMLP(self._model_dir, metadata, target="quality",
+                                     feature_count=len(self._feature_builder.feature_names))
+        elif self._backend == "lightgbm":
+            model_path = self._model_dir / "accuracy_model.txt"
+            if not model_path.exists():
+                raise FileNotFoundError(
+                    f"Missing LightGBM model for accuracy predictor at {model_path}"
+                )
+            self._booster = lgb.Booster(model_file=str(model_path))
+        else:
+            raise ValueError(f"Unsupported predictor backend: {self._backend}")
         self._lock = threading.Lock()
 
     def _inverse_link(self, value: float) -> float:
@@ -174,7 +183,7 @@ class AccuracyPredictor:
         *,
         prompt_context: Optional[PromptFeatureContext] = None,
     ) -> list[float]:
-        """Predict accuracy for multiple request/model pairs in a single LightGBM call."""
+        """Predict accuracy for multiple request/model pairs in one backend call."""
         if not admissions:
             return []
         feature_matrix = np.vstack(
@@ -188,6 +197,8 @@ class AccuracyPredictor:
         )
         with self._lock:
             preds = self._booster.predict(feature_matrix)
+        if self._backend == "numpy_mlp":
+            preds = np.clip(preds, 0.0, 1.0)
         return [self._inverse_link(float(val)) for val in preds]
 
 

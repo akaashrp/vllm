@@ -1719,6 +1719,11 @@ class Scheduler(SchedulerInterface):
                 batch_prefill_x_processed_ctx_sum=int(
                     scheduler_output.batch_prefill_x_processed_ctx_sum
                 ),
+                scheduled_tokens_by_request={
+                    request_id: int(tokens)
+                    for request_id, tokens in
+                    scheduler_output.num_scheduled_tokens.items()
+                },
             )
 
         return SchedulerStateSnapshot(

@@ -115,6 +115,9 @@ def test_partial_prefill_projection_matches_empty_model_output() -> None:
     assert planned.inflight_batch.batch_prefill_tokens_sq == 16
     assert planned.inflight_batch.batch_decode_tokens == 0
     assert planned.inflight_batch.projected_output_request_indices == ()
+    assert planned.inflight_batch.scheduled_tokens_by_request == {
+        request.request_id: 4
+    }
 
     scheduler.update_from_output(
         scheduler_output,

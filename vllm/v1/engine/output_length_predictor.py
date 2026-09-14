@@ -466,7 +466,7 @@ class PromptFeatureExtractor:
 
 
 class OutputLengthPredictor:
-    """Loads LightGBM-based regressors and provides admission-time estimates."""
+    """Loads LightGBM or exported MLP admission-time regressors."""
 
     def __init__(
         self,
@@ -498,7 +498,17 @@ class OutputLengthPredictor:
         mean_model_filename = metadata.get("mean_model_file", "mean_model.txt")
         mean_model_path = self._model_dir / mean_model_filename
         self._mean_model_outputs_log = False
-        if mean_model_path.exists():
+        self._backend = metadata.get("predictor_backend", "lightgbm")
+        if self._backend == "numpy_mlp":
+            from vllm.v1.engine.mlp_predictor import NumpyMLP
+            if metadata.get("mean_model_target") != "log1p_tokens":
+                raise ValueError("MLP length artifacts require log1p_tokens targets")
+            self._mean_model = NumpyMLP(self._model_dir, metadata, target="output_tokens",
+                                        feature_count=len(self._feature_extractor.feature_names))
+            self._mean_model_outputs_log = True
+        elif self._backend != "lightgbm":
+            raise ValueError(f"Unsupported predictor backend: {self._backend}")
+        elif mean_model_path.exists():
             self._mean_model = self._load_booster(mean_model_path)
             mean_model_target = metadata.get("mean_model_target", "tokens")
             self._mean_model_outputs_log = mean_model_target != "tokens"
@@ -561,6 +571,8 @@ class OutputLengthPredictor:
 
         for offset, admission_idx in enumerate(valid_indices):
             mean_pred = float(mean_preds[offset])
+            if self._backend == "numpy_mlp":
+                mean_pred = float(np.clip(mean_pred, 0, math.log1p(8192)))
             if self._mean_model_outputs_log:
                 mean_tokens = max(math.expm1(mean_pred), 1.0)
             else:

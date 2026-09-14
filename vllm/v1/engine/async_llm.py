@@ -123,6 +123,13 @@ class AsyncLLM(EngineClient):
                     sched_cfg.output_length_model_path,
                 )
             except Exception as exc:
+                if (
+                    sched_cfg.enable_snapshot_shm_publishing
+                    or sched_cfg.enable_wait_time_simulation
+                ):
+                    raise ValueError(
+                        "Scheduler snapshots require a usable output-length predictor"
+                    ) from exc
                 logger.warning(
                     "Failed to initialize output-length predictor: %s", exc
                 )
@@ -344,22 +351,41 @@ class AsyncLLM(EngineClient):
     def _attach_output_length_prediction(
         self, request: EngineCoreRequest, prompt_text: Optional[str]
     ) -> None:
-        if (
-            self.output_length_predictor is None
-            or not prompt_text
-            or not request.prompt_token_ids
-        ):
+        sched_cfg = self.vllm_config.scheduler_config
+        required = (
+            sched_cfg.enable_snapshot_shm_publishing
+            or sched_cfg.enable_wait_time_simulation
+        )
+        if self.output_length_predictor is None:
+            if required:
+                raise ValueError("Scheduler snapshots require an output-length predictor")
             return
+        if not request.prompt_token_ids:
+            if required:
+                raise ValueError("Output-length prediction requires prompt token IDs")
+            return
+        if not prompt_text:
+            # Mistral's chat template yields token IDs. OpenAIServing therefore
+            # passes no prompt text, even though the request is valid. Decode
+            # only for predictor features; preserve the engine's token IDs.
+            if self.tokenizer is None:
+                raise ValueError("Token-only output-length prediction requires a tokenizer")
+            prompt_text = self.tokenizer.decode(request.prompt_token_ids)
+            if not prompt_text:
+                raise ValueError("Cannot derive prompt text for output-length prediction")
         prompt_tokens = len(request.prompt_token_ids)
-        if prompt_tokens <= 0:
-            return
         admission = AdmissionFeatures(
             model_id=self.model_config.model,
             prompt_text=prompt_text,
             prompt_token_count=prompt_tokens,
         )
         prediction = self.output_length_predictor.predict(admission)
-        assert prediction is not None, "OutputLengthPredictor failed to return a prediction"
+        if (
+            prediction is None
+            or not np.isfinite(prediction.mean_tokens)
+            or prediction.mean_tokens <= 0
+        ):
+            raise ValueError("Invalid output-length prediction before engine admission")
         request.predicted_output_tokens_mean = prediction.mean_tokens
 
     async def _add_request(

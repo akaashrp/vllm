@@ -151,6 +151,7 @@ def test_inflight_batch_descriptor_round_trip():
         batch_sq_sum_context_len=320,
         projected_output_request_indices=(0,),
         batch_prefill_x_processed_ctx_sum=96,
+        scheduled_tokens_by_request={"req-1": 10},
     )
 
     decoded = decode_scheduler_state_snapshot(encode_scheduler_state_snapshot(snapshot))
@@ -164,4 +165,5 @@ def test_inflight_batch_descriptor_round_trip():
         "batch_sq_sum_context_len": 320,
         "projected_output_request_indices": [0],
         "batch_prefill_x_processed_ctx_sum": 96,
+        "scheduled_tokens_by_request": {"req-1": 10},
     }

@@ -71,6 +71,11 @@ class InflightBatchSnapshot:
     batch_sq_sum_context_len: int
     projected_output_request_indices: Tuple[int, ...]
     batch_prefill_x_processed_ctx_sum: int = 0
+    # Computed-token counts in a planned snapshot already include this work.
+    # Expose the per-request increments so telemetry consumers can recover
+    # committed progress without treating the executing batch as completed.
+    # Native readers deliberately ignore this optional msgpack map field.
+    scheduled_tokens_by_request: Optional[Dict[str, int]] = None
 
 
 @dataclass(slots=True)
