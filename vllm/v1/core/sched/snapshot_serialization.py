@@ -25,6 +25,10 @@ def _serialize_value(value: Any) -> Any:
         return {
             field.name: _serialize_value(getattr(value, field.name))
             for field in fields(value)
+            if not (
+                field.metadata.get("omit_if_none")
+                and getattr(value, field.name) is None
+            )
         }
     if isinstance(value, dict):
         return {key: _serialize_value(val) for key, val in value.items()}

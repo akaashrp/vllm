@@ -478,6 +478,12 @@ class EngineArgs:
     snapshot_shm_publish_interval_ms: int = (
         SchedulerConfig.snapshot_shm_publish_interval_ms
     )
+    remaining_length_mode: str = SchedulerConfig.remaining_length_mode
+    remaining_length_table: Optional[str] = SchedulerConfig.remaining_length_table
+    remaining_length_quantile: float = SchedulerConfig.remaining_length_quantile
+    remaining_length_conditioning: str = (
+        SchedulerConfig.remaining_length_conditioning
+    )
 
     disable_hybrid_kv_cache_manager: bool = (
         SchedulerConfig.disable_hybrid_kv_cache_manager
@@ -1109,6 +1115,22 @@ class EngineArgs:
             "--snapshot-shm-publish-interval-ms",
             **scheduler_kwargs["snapshot_shm_publish_interval_ms"],
         )
+        scheduler_group.add_argument(
+            "--remaining-length-mode",
+            **scheduler_kwargs["remaining_length_mode"],
+        )
+        scheduler_group.add_argument(
+            "--remaining-length-table",
+            **scheduler_kwargs["remaining_length_table"],
+        )
+        scheduler_group.add_argument(
+            "--remaining-length-quantile",
+            **scheduler_kwargs["remaining_length_quantile"],
+        )
+        scheduler_group.add_argument(
+            "--remaining-length-conditioning",
+            **scheduler_kwargs["remaining_length_conditioning"],
+        )
 
         # vLLM arguments
         vllm_kwargs = get_kwargs(VllmConfig)
@@ -1613,6 +1635,10 @@ class EngineArgs:
             snapshot_shm_publish_interval_ms=(
                 self.snapshot_shm_publish_interval_ms
             ),
+            remaining_length_mode=self.remaining_length_mode,
+            remaining_length_table=self.remaining_length_table,
+            remaining_length_quantile=self.remaining_length_quantile,
+            remaining_length_conditioning=self.remaining_length_conditioning,
             is_multimodal_model=model_config.is_multimodal_model,
             is_encoder_decoder=model_config.is_encoder_decoder,
             send_delta_data=(envs.VLLM_USE_RAY_SPMD_WORKER and parallel_config.use_ray),

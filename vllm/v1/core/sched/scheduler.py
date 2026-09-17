@@ -29,6 +29,11 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.sched.interface import SchedulerInterface
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
+from vllm.v1.core.sched.remaining_length import (
+    RemainingLengthTable,
+    remaining_length_target,
+    rule_name,
+)
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 from vllm.v1.core.sched.state_snapshot import (
     InflightBatchSnapshot,
@@ -83,6 +88,20 @@ class Scheduler(SchedulerInterface):
         self._decode_tail_residual_max_samples = 4096
         self._decode_tail_min_samples = 200
         self._decode_tail_alpha = 1.25
+        # Optional survival-quantile target for running requests (per-engine
+        # flag; mode "off" keeps the prediction + reserve rule unchanged).
+        self._remaining_length_mode = str(self.scheduler_config.remaining_length_mode)
+        self._remaining_length_quantile = float(
+            self.scheduler_config.remaining_length_quantile
+        )
+        self._remaining_length_conditioning = str(
+            self.scheduler_config.remaining_length_conditioning
+        )
+        self._remaining_length_table: Optional[RemainingLengthTable] = None
+        if self._remaining_length_mode != "off":
+            self._remaining_length_table = RemainingLengthTable.load(
+                self.scheduler_config.remaining_length_table
+            )
 
         # include_finished_set controls whether a separate set of finished
         # request ids should be included in the EngineCoreOutputs returned
@@ -146,6 +165,19 @@ class Scheduler(SchedulerInterface):
                 self.scheduler_config.simulation_batch_time_feature_set
             ),
         )
+        if self._remaining_length_table is not None:
+            # Provenance travels with every published snapshot; the fields are
+            # omitted from the payload when the flag is off.
+            self._config_snapshot_template = replace(
+                self._config_snapshot_template,
+                remaining_length_rule=rule_name(
+                    self._remaining_length_mode,
+                    self._remaining_length_quantile,
+                    self._remaining_length_conditioning,
+                ),
+                remaining_length_quantile=self._remaining_length_quantile,
+                remaining_length_table_sha256=self._remaining_length_table.sha256,
+            )
         self._parallel_snapshot_template = SchedulerParallelSnapshot(
             decode_context_parallel_size=self.dcp_world_size
         )
@@ -1561,11 +1593,30 @@ class Scheduler(SchedulerInterface):
             num_output_processed_tokens + 1,
         )
         decode_budget = max(self.max_model_len - num_prompt_tokens, 1)
-        num_output_target_tokens = min(
-            num_output_target_tokens,
+        max_target = min(
             max(request.max_tokens, num_output_processed_tokens + 1),
             decode_budget,
         )
+        num_output_target_tokens = min(num_output_target_tokens, max_target)
+        if (
+            self._remaining_length_table is not None
+            and request.status == RequestStatus.RUNNING
+            and request.num_computed_tokens >= num_prompt_tokens
+        ):
+            # Running requests with a complete prefill: survival quantile of
+            # total length given the tokens generated so far (running_all), or
+            # only once the current rule is exhausted (exhausted_only); cap-aware.
+            # Waiting requests and prefills keep prediction + reserve.
+            num_output_target_tokens = remaining_length_target(
+                self._remaining_length_table,
+                mode=self._remaining_length_mode,
+                quantile=self._remaining_length_quantile,
+                conditioning=self._remaining_length_conditioning,
+                current_target=num_output_target_tokens,
+                num_output_processed_tokens=num_output_processed_tokens,
+                num_prompt_tokens=num_prompt_tokens,
+                max_target=max_target,
+            )
         assert (
             num_output_target_tokens > num_output_processed_tokens
         ), "target number of tokens must be greater than processed number of tokens"

@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Optional, Tuple, Dict
 from vllm.v1.kv_cache_interface import KVCacheGroupSpec
 # from kv_cache_manager import KVCacheBlocks
@@ -45,6 +45,17 @@ class SchedulerConfigSnapshot:
     # num_lookahead_tokens: int # speculative decoding
     policy: str
     batch_time_feature_set: str = "legacy"
+    # Remaining-decode target provenance. Present only when the engine runs
+    # with --remaining-length-table; native readers ignore unknown config keys.
+    remaining_length_rule: Optional[str] = field(
+        default=None, metadata={"omit_if_none": True}
+    )
+    remaining_length_quantile: Optional[float] = field(
+        default=None, metadata={"omit_if_none": True}
+    )
+    remaining_length_table_sha256: Optional[str] = field(
+        default=None, metadata={"omit_if_none": True}
+    )
 
 @dataclass(slots=True)
 class SchedulerKVCacheSnapshot:

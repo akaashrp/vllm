@@ -141,6 +141,18 @@ class SchedulerConfig:
     snapshot_shm_name: Optional[str] = None
     snapshot_shm_size_bytes: int = 8 * 1024 * 1024
     snapshot_shm_publish_interval_ms: int = 0
+    remaining_length_mode: str = "off"
+    """Remaining-decode target rule for running requests: "off" keeps
+    prediction + adaptive reserve; "running_all" uses the survival quantile of
+    remaining_length_table for every running request with a complete prefill;
+    "exhausted_only" switches to it only once the current rule leaves <= 1 token."""
+    remaining_length_table: Optional[str] = None
+    """Path of the survival table (JSON, one model) required when
+    remaining_length_mode is not "off"."""
+    remaining_length_quantile: float = 0.5
+    """Survival quantile used with remaining_length_table."""
+    remaining_length_conditioning: str = "prompt_bin"
+    """"prompt_bin" (prompt-length bin, backed off to the model) or "model"."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to
@@ -378,6 +390,24 @@ class SchedulerConfig:
             raise ValueError(
                 "snapshot_shm_publish_interval_ms must be greater than or equal "
                 "to 0."
+            )
+        if self.remaining_length_mode not in ("off", "running_all", "exhausted_only"):
+            raise ValueError(
+                "remaining_length_mode must be one of: off, running_all, "
+                "exhausted_only."
+            )
+        if self.remaining_length_conditioning not in ("model", "prompt_bin"):
+            raise ValueError(
+                "remaining_length_conditioning must be one of: model, prompt_bin."
+            )
+        if self.remaining_length_mode != "off" and not self.remaining_length_table:
+            raise ValueError(
+                "remaining_length_table must be set when remaining_length_mode "
+                "is not 'off'."
+            )
+        if not (0.0 < self.remaining_length_quantile <= 1.0):
+            raise ValueError(
+                "remaining_length_quantile must be in (0, 1]."
             )
         if not (0.0 < self.output_length_tail_quantile < 1.0):
             raise ValueError(
